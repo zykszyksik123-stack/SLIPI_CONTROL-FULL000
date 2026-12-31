@@ -109,6 +109,7 @@ fn main() {
         }));
     }
     let result=builder
+        .manage(source_updates::UpdateRuntime::default())
         .manage(Mutex::new(norbanner_shell::sysinfo::Sampler::default()))
         .manage(features::RecorderState::default()).manage(features::ReplayState::default())
         .manage(features::FpsRuntime::default()).manage(features::GameRuntime::default())
@@ -184,7 +185,7 @@ fn main() {
             features::crosshair_active,
             hotkeys::hotkey_status,
             verification::frontend_error,
-            source_updates::check_update,source_updates::install_update,
+            source_updates::check_update,source_updates::install_update,source_updates::update_app_ready,
             pick_folder,pick_game_exe,open_system_settings
         ]).run(tauri::generate_context!());
     if let Err(error) = result {

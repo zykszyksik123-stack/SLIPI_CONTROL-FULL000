@@ -1,0 +1,34 @@
+{
+  "ru": {
+    "title": "Обновление SLIPI CONTROL",
+    "subtitle": "Настройки, прицелы и клипы сохраняются.",
+    "waiting": "Закрываем приложение…",
+    "applying": "Устанавливаем обновлённые файлы…",
+    "dependencies": "Подготавливаем компоненты…",
+    "frontend": "Собираем интерфейс…",
+    "native": "Собираем приложение…",
+    "opening": "Открываем новую версию…",
+    "restoring": "Восстанавливаем предыдущую версию…",
+    "complete": "Обновление завершено",
+    "failed": "Не удалось завершить обновление",
+    "hint": "Это может занять несколько минут. Приложение откроется автоматически.",
+    "close": "Закрыть",
+    "log": "Открыть журнал"
+  },
+  "en": {
+    "title": "Updating SLIPI CONTROL",
+    "subtitle": "Your settings, crosshairs and clips are preserved.",
+    "waiting": "Closing the application…",
+    "applying": "Installing updated files…",
+    "dependencies": "Preparing components…",
+    "frontend": "Building the interface…",
+    "native": "Building the application…",
+    "opening": "Opening the new version…",
+    "restoring": "Restoring the previous version…",
+    "complete": "Update complete",
+    "failed": "The update could not be completed",
+    "hint": "This can take a few minutes. The application will reopen automatically.",
+    "close": "Close",
+    "log": "Open log"
+  }
+}

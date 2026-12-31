@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing version tag, for example v0.3.1'
+        description: 'Existing version tag, for example v0.3.2'
         required: true
 permissions:
   contents: write
@@ -32,7 +32,10 @@ jobs:
           "RELEASE_VERSION=$($env:RELEASE_TAG.Substring(1))" >> $env:GITHUB_ENV
       - uses: Swatinem/rust-cache@v2
       - name: Test source updater
-        run: node --test tests/source-update.test.mjs
+        run: node --test tests/*.test.mjs
+      - name: Validate native updater window
+        shell: powershell
+        run: powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File tests/validate-update-window.ps1
       - name: Install frontend dependencies
         working-directory: apps/slipi
         run: npm ci
@@ -42,6 +45,14 @@ jobs:
       - name: Build frontend
         working-directory: apps/slipi
         run: npm run build
+      - name: Test update confirmation interface
+        shell: pwsh
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP/slipi-ui-test" --no-audit --no-fund --package-lock=false playwright
+          if ($LASTEXITCODE -ne 0) { throw 'UI test dependency installation failed' }
+          $env:SLIPI_PLAYWRIGHT_MODULE = "$env:RUNNER_TEMP/slipi-ui-test/node_modules/playwright"
+          node tests/update-ui.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Update UI test failed' }
       - name: Test and validate native code
         run: cargo test --locked --release -p slipi-control
       - name: Build native code for validation

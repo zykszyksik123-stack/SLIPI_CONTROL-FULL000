@@ -1,8 +1,11 @@
 param([switch]$SkipInstall)
 $ErrorActionPreference = 'Stop'
 $projectRoot = $PSScriptRoot
-& node --test (Join-Path $projectRoot 'tests\source-update.test.mjs')
+$updaterTests = @(Get-ChildItem -LiteralPath (Join-Path $projectRoot 'tests') -Filter '*.test.mjs' | ForEach-Object { $_.FullName })
+& node --test @updaterTests
 if ($LASTEXITCODE -ne 0) { throw 'Source updater tests failed' }
+& powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'tests\validate-update-window.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'Updater window validation failed' }
 Push-Location (Join-Path $projectRoot 'apps\slipi')
 try {
     if (-not $SkipInstall) {

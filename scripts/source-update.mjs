@@ -185,18 +185,30 @@ export function applyStaged(root, staged, previous, next, backup, afterWrite = (
   return { updated:true, version:next.version, changed:changes.filter(c=>!c.remove).length, removed:changes.filter(c=>c.remove).length, backup };
 }
 
-export async function apply(root, get = download) {
+export function updateDirectory(root) {
   const updates = path.join(root,'.slipi-updates');
   if (exists(updates) && fs.lstatSync(updates).isSymbolicLink()) fail('Update directory cannot be a link');
   fs.mkdirSync(updates,{recursive:true});
+  return updates;
+}
+
+export async function withUpdateLock(root, work) {
+  const updates=updateDirectory(root);
+  const restart=path.join(updates,'restart.lock');
+  if (exists(restart) && json(restart).pid !== process.pid) fail('An automatic update is already running');
   const lockPath=path.join(updates,'update.lock');
   const lock=fs.openSync(lockPath,'wx');
-  try {
+  try { return await work(); }
+  finally { fs.closeSync(lock); fs.unlinkSync(lockPath); }
+}
+
+async function prepareUnlocked(root, expectedVersion, get) {
     const result=await check(root, get);
     if (!result.available) return {updated:false,version:result.current};
+    if (expectedVersion && result.version !== expectedVersion) fail('The available version changed. Check for updates again.');
     if (!exists(path.join(root,MANIFEST))) fail('source-manifest.json is missing. Extract a published source ZIP; use Git to update Git checkouts.');
     const previous=validateManifest(json(path.join(root,MANIFEST)),result.remote.repository);
-    const transaction=path.join(updates,randomUUID()); fs.mkdirSync(transaction);
+    const id=randomUUID(), transaction=path.join(updateDirectory(root),id); fs.mkdirSync(transaction);
     const bytes=await get(result.remote.archive.url,268435456);
     if (bytes.length !== result.remote.archive.size || hash(bytes) !== result.remote.archive.sha256) fail('ZIP SHA-256/size mismatch; update not applied');
     const zip=path.join(transaction,'source.zip'); fs.writeFileSync(zip,bytes);
@@ -205,10 +217,58 @@ export async function apply(root, get = download) {
     const included=validateManifest(json(path.join(staged,MANIFEST)),result.remote.repository);
     if (included.version !== result.remote.version || JSON.stringify(included.files) !== JSON.stringify(result.remote.files)) fail('ZIP and release manifest disagree');
     if (config(staged).repository !== result.remote.repository) fail('Update cannot change repository');
-    const applied=applyStaged(root,staged,previous,result.remote,path.join(transaction,'backup'));
-    writeJson(path.join(updates,'last-result.json'),applied);
-    return applied;
-  } finally { fs.closeSync(lock); fs.unlinkSync(lockPath); }
+    verifyTree(staged,result.remote);
+    planUpdate(root,previous,result.remote);
+    writeJson(path.join(transaction,'prepared.json'),{schema:1,previous,next:result.remote});
+    return {prepared:true,transaction:id,version:result.version};
+}
+
+export function transactionDirectory(root, id) {
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) fail('Invalid update transaction');
+  const dir=path.join(updateDirectory(root),id);
+  if (!fs.statSync(dir).isDirectory() || fs.lstatSync(dir).isSymbolicLink()) fail('Invalid transaction directory');
+  return dir;
+}
+
+export function preparedUpdate(root,id) {
+  const dir=transactionDirectory(root,id), data=json(path.join(dir,'prepared.json'));
+  if(data.schema!==1) fail('Invalid prepared update');
+  const repository=config(root).repository;
+  validateManifest(data.previous,repository);validateManifest(data.next,repository);
+  return {dir,...data};
+}
+
+export async function prepareUpdate(root,version,get=download) {
+  if(version && !/^\d+\.\d+\.\d+$/.test(version)) fail('Invalid update version');
+  return withUpdateLock(root,()=>prepareUnlocked(root,version,get));
+}
+
+function applyPreparedUnlocked(root,id) {
+  const data=preparedUpdate(root,id);
+  const current=validateManifest(json(path.join(root,MANIFEST)),data.previous.repository);
+  if(JSON.stringify(current)!==JSON.stringify(data.previous)) fail('Installed version changed while preparing the update');
+  const result=applyStaged(root,path.join(data.dir,'extracted','SLIPI_CONTROL'),data.previous,data.next,path.join(data.dir,'backup'));
+  writeJson(path.join(updateDirectory(root),'last-result.json'),result);
+  return result;
+}
+
+export async function applyPrepared(root,id) {
+  return withUpdateLock(root,()=>applyPreparedUnlocked(root,id));
+}
+
+export function snapshotBootstrap(root,id) {
+  const dir=path.join(transactionDirectory(root,id),'bootstrap');fs.mkdirSync(dir);
+  for(const name of ['source-update.mjs','archive.ps1','update-runner.mjs','update-window.ps1','update-ui.json']) {
+    fs.copyFileSync(guarded(root,'scripts/'+name),path.join(dir,name));
+  }
+  return dir;
+}
+
+export async function apply(root, get = download) {
+  return withUpdateLock(root,async()=>{
+    const ready=await prepareUnlocked(root,null,get);
+    return ready.prepared ? applyPreparedUnlocked(root,ready.transaction) : ready;
+  });
 }
 
 export function pack(root, output, version) {
@@ -257,10 +317,11 @@ export function rollback(root) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args=process.argv.slice(2), action=args[0], option=name=>args[args.indexOf(name)+1];
+  const args=process.argv.slice(2), action=args[0], option=name=>args.includes(name)?args[args.indexOf(name)+1]:undefined;
   const root=path.resolve(args.includes('--root') ? option('--root') : path.join(HERE,'..'));
   try {
-    const result=action==='check' ? await check(root) : action==='apply' ? await apply(root) : action==='rollback' ? rollback(root) : action==='pack' ? pack(root,path.resolve(option('--out')),option('--version')) : fail('Use check, apply, rollback, or pack --out DIR --version X.Y.Z');
+    const result=action==='check' ? await check(root) : action==='apply' ? await apply(root) : action==='prepare' ? await prepareUpdate(root,option('--version')) : action==='rollback' ? rollback(root) : action==='pack' ? pack(root,path.resolve(option('--out')),option('--version')) : fail('Use check, apply, prepare, rollback, or pack --out DIR --version X.Y.Z');
+    if(action==='prepare' && result.prepared) snapshotBootstrap(root,result.transaction);
     if (action==='check') delete result.remote;
     process.stdout.write(JSON.stringify(result)+'\n');
   } catch (error) { process.stderr.write(String(error.message)+'\n'); process.exitCode=1; }

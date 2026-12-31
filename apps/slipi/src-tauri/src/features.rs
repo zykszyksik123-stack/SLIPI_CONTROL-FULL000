@@ -566,6 +566,7 @@ pub async fn games_auto_tick(
     recorder_state: State<'_, RecorderState>,
     fps_state: State<'_, FpsRuntime>,
 ) -> Result<ActiveGameView, String> {
+    if crate::source_updates::in_progress(&app) { return Err("Update in progress".into()); }
     let profiles = games_list(app.clone())?;
     let running = games_running()?;
     let next = profiles

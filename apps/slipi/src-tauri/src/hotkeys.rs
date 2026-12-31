@@ -51,7 +51,7 @@ pub fn start(app: AppHandle) {
         let mut message = MSG::default();
         // SAFETY: MSG is valid, and this loop runs only on the owning thread.
         while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
-            if message.message == WM_HOTKEY {
+            if message.message == WM_HOTKEY && !crate::source_updates::in_progress(&app) {
                 if let Some((_, _, action)) = shortcuts
                     .iter()
                     .find(|(id, _, _)| *id as usize == message.wParam.0)
