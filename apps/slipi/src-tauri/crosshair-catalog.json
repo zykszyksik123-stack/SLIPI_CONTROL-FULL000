@@ -1,0 +1,627 @@
+[
+    {
+        "category":  "Cross",
+        "name":  "Simple",
+        "spec":  "+ 6 2 3"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Simple-Mini",
+        "spec":  "+ 4 2 2 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Simple-Medium",
+        "spec":  "+ 9 2 4"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Simple-Out",
+        "spec":  "+ 8 3 8 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Simple-Nano",
+        "spec":  "+ 2 2 1 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Classic-Green",
+        "spec":  "+ 6 2 3 #39FF14 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Thin-Long",
+        "spec":  "+ 14 1 4"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Heavy",
+        "spec":  "+ 8 4 4 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Round-Soft",
+        "spec":  "+ 8 4 3 ~1 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Sniper-Fine",
+        "spec":  "+ 24 1 6 %80"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Solid-Plus",
+        "spec":  "+ 7 2 0 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Block-Plus",
+        "spec":  "+ 5 4 0 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Clover-X",
+        "spec":  "x 5 3 3 ~1 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Saber-X",
+        "spec":  "x 12 2 4"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Star-Six",
+        "spec":  "y 6 7 2 3"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Star-Eight",
+        "spec":  "y 8 6 1 4"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Trident",
+        "spec":  "y 3 9 2 3"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Propeller",
+        "spec":  "y 3 10 4 4 ~1 #FFD400 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Penta",
+        "spec":  "y 5 6 2 4 #00E5FF"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Double-Cross",
+        "spec":  "+ 5 2 3;x 3 1 8"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Compass",
+        "spec":  "+ 10 2 5;x 4 2 5 #FF4655"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Tactical-Ticks",
+        "spec":  "+ 4 2 3;+ 3 2 14 %70"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Needle",
+        "spec":  "+ 11 1 1 #FF2D55"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Wide-Gap",
+        "spec":  "+ 6 2 14 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Frost",
+        "spec":  "+ 7 2 4 #A5F3FC ~1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Amber",
+        "spec":  "+ 5 3 5 #FFB000 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Royal",
+        "spec":  "+ 9 2 2 #A855F7 !1"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Ghost",
+        "spec":  "+ 8 2 4 %45"
+    },
+    {
+        "category":  "Cross",
+        "name":  "Tilted",
+        "spec":  "+ 8 2 4 @22"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Simple-Ring",
+        "spec":  "o 12 2"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring-Thin",
+        "spec":  "o 9 1"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring-Bold",
+        "spec":  "o 10 4 !1"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring-Mini",
+        "spec":  "o 4 2 !1"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring-Large",
+        "spec":  "o 22 1 %80"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring-Double",
+        "spec":  "o 8 1;o 14 1 %70"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring-Triple",
+        "spec":  "o 5 1;o 10 1;o 15 1"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring-Dashed",
+        "spec":  "o 13 2 dash"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring-Dotted",
+        "spec":  "o 13 2 dot"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Dot-Ring-12",
+        "spec":  "r 12 2 13"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Dot-Ring-8",
+        "spec":  "r 8 3 11 !1"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring+Dot",
+        "spec":  "o 14 1;d 5 #39FF14"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Red-Halo",
+        "spec":  "o 11 2 #FF4655 !1"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Cyan-Halo",
+        "spec":  "o 16 3 #00E5FF %75"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Target",
+        "spec":  "o 6 1;o 13 2 #FFD400"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Orbit",
+        "spec":  "o 10 1;r 4 4 16"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Gunsight",
+        "spec":  "o 16 1;+ 5 1 14"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Donut",
+        "spec":  "o 7 5 %55"
+    },
+    {
+        "category":  "Circle",
+        "name":  "Ring-Ticks",
+        "spec":  "o 11 2;+ 5 2 11"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Dot-1px",
+        "spec":  "q 1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Square-2x2",
+        "spec":  "q 2"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Square-4x4",
+        "spec":  "q 4"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Square-6x6",
+        "spec":  "q 6 !1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Dot-Micro",
+        "spec":  "d 3 !1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Simple-4x4",
+        "spec":  "d 4 !1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Dot-Medium",
+        "spec":  "d 6 !1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Simple-Big",
+        "spec":  "d 11 !1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Dot-Huge",
+        "spec":  "d 16 %70"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Green-Dot",
+        "spec":  "d 5 #39FF14 !1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Red-Dot",
+        "spec":  "d 5 #FF2D55 !1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Glow-Cyan",
+        "spec":  "d 14 #00E5FF %35;d 4 #FFFFFF"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Bullseye",
+        "spec":  "d 3 #FF4655;o 5 2"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Diamond",
+        "spec":  "q 6 @45 !1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Twin-Dots",
+        "spec":  "r 2 3 6 !1"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Triple-Dots",
+        "spec":  "r 3 3 7"
+    },
+    {
+        "category":  "Dot",
+        "name":  "Quad-Dots",
+        "spec":  "r 4 3 8 @45 #FFD400"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Simple-Big-Arrows",
+        "spec":  "ar 4 10 6 8 in;d 5"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Dot-Arrows-In",
+        "spec":  "ar 4 5 5 7 in !1;d 4"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Dot-Arrows-Out",
+        "spec":  "ar 4 7 9 7 out !1;d 6"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Royal-Y-Shape",
+        "spec":  "ar 3 8 8 9 out #A855F7 !1;d 4 #FFD400"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Pincer",
+        "spec":  "ar 2 10 7 5 in @90"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "X-Arrows",
+        "spec":  "ar 4 8 6 6 in @45 !1"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Hex-Arrows",
+        "spec":  "ar 6 6 4 8 in"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Octo-Darts",
+        "spec":  "ar 8 5 3 10 in %85"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Outward-Big",
+        "spec":  "ar 4 12 12 10 out #FF4655 !1"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Needle-Arrows",
+        "spec":  "ar 4 16 3 4 in"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Arrow-Lines",
+        "spec":  "ar 2 5 6 16 out @90;ln 1 7 2 0 0;+ 2 2 1"
+    },
+    {
+        "category":  "Arrows",
+        "name":  "Triangle-Focus",
+        "spec":  "ar 3 9 10 6 in @180 #00E5FF"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Classic-Dot",
+        "spec":  "+ 6 2 4;d 2"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Green-Dot-Cross",
+        "spec":  "+ 7 2 5 !1;d 4 #39FF14 !1"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Micro-Dot",
+        "spec":  "+ 3 1 3;q 1"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Cross-Ring-Dot",
+        "spec":  "+ 8 2 8;o 8 2 dash #00E5FF;d 3"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "CrossX-Dot",
+        "spec":  "x 7 2 4 !1;d 3"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Ring+Cross",
+        "spec":  "o 14 3 !1;+ 5 2 0"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Heavy-Dot",
+        "spec":  "+ 6 4 6 !1;d 6 !1"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Y-Dot",
+        "spec":  "y 3 7 2 5;d 3 #FF4655"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Long-Dot",
+        "spec":  "+ 16 1 7;d 3"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Star-Dot",
+        "spec":  "y 8 4 1 6;d 4"
+    },
+    {
+        "category":  "Cross-Dot",
+        "name":  "Square-Dot-Cross",
+        "spec":  "+ 5 2 7;sq 7 1"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "Micro-T",
+        "spec":  "T 4 2 2 !1"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "Simple-T",
+        "spec":  "T 7 2 3"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "T-Bold",
+        "spec":  "T 8 4 4 !1"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "T-Long",
+        "spec":  "T 16 1 5"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "T-Green",
+        "spec":  "T 6 2 4 #39FF14 !1"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "T-Dot",
+        "spec":  "T 7 2 5;d 3"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "T-Chevron",
+        "spec":  "T 6 3 6 !1;ch 1 9 5 2 0"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "T-Wide",
+        "spec":  "T 8 2 12 ~1"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "T-Ring",
+        "spec":  "T 5 2 9;o 7 1"
+    },
+    {
+        "category":  "T-Shape",
+        "name":  "T-Red-Core",
+        "spec":  "T 9 2 2 #FF4655;q 2 #FFFFFF"
+    },
+    {
+        "category":  "Segments",
+        "name":  "Quad-Arc",
+        "spec":  "sg 4 13 3 10 @45"
+    },
+    {
+        "category":  "Segments",
+        "name":  "Rusty-RedDot",
+        "spec":  "sg 4 14 3 9 #FF2D55;d 4 #FF2D55"
+    },
+    {
+        "category":  "Segments",
+        "name":  "Tri-Arc",
+        "spec":  "sg 3 13 2 8"
+    },
+    {
+        "category":  "Segments",
+        "name":  "Hex-Ring",
+        "spec":  "sg 6 12 2 4"
+    },
+    {
+        "category":  "Segments",
+        "name":  "Twelve-Ticks",
+        "spec":  "sg 12 14 4 4"
+    },
+    {
+        "category":  "Segments",
+        "name":  "Half-Moons",
+        "spec":  "sg 2 12 3 10 @90"
+    },
+    {
+        "category":  "Segments",
+        "name":  "Lines-Dot",
+        "spec":  "ln 1 6 2 9 0;d 2"
+    },
+    {
+        "category":  "Segments",
+        "name":  "Range-Ladder",
+        "spec":  "ln 4 10 1 6 5"
+    },
+    {
+        "category":  "Segments",
+        "name":  "SQ-Dot",
+        "spec":  "bc 16 4 2;+ 2 1 3;q 2"
+    },
+    {
+        "category":  "Segments",
+        "name":  "Repair-Progress",
+        "spec":  "br 13 3 180 @90 %35"
+    },
+    {
+        "category":  "Brackets",
+        "name":  "Simple-Brackets",
+        "spec":  "br 15 2 80"
+    },
+    {
+        "category":  "Brackets",
+        "name":  "Brackets-Dot",
+        "spec":  "br 14 2 100;d 3"
+    },
+    {
+        "category":  "Brackets",
+        "name":  "Brackets-Plus",
+        "spec":  "br 15 2 70;+ 2 2 0"
+    },
+    {
+        "category":  "Brackets",
+        "name":  "Brackets-Ring",
+        "spec":  "br 16 3 70 !1;o 6 2"
+    },
+    {
+        "category":  "Brackets",
+        "name":  "Horizon",
+        "spec":  "br 14 4 90 @90;d 4"
+    },
+    {
+        "category":  "Brackets",
+        "name":  "Thick-Guards",
+        "spec":  "br 12 6 100 %60;d 3"
+    },
+    {
+        "category":  "Brackets",
+        "name":  "Square-Brackets",
+        "spec":  "bs 18 4 2 10 !1"
+    },
+    {
+        "category":  "Brackets",
+        "name":  "Corner-Box",
+        "spec":  "bc 22 6 2"
+    },
+    {
+        "category":  "Brackets",
+        "name":  "Bracket-Scope",
+        "spec":  "bs 24 6 1 14 #00E5FF;+ 3 1 2"
+    },
+    {
+        "category":  "Chevrons",
+        "name":  "Chevron",
+        "spec":  "ch 1 12 7 2 0 !1"
+    },
+    {
+        "category":  "Chevrons",
+        "name":  "Chevron-Mini",
+        "spec":  "ch 1 8 5 2 0"
+    },
+    {
+        "category":  "Chevrons",
+        "name":  "Chevron-Bold",
+        "spec":  "ch 1 16 9 4 0 !1"
+    },
+    {
+        "category":  "Chevrons",
+        "name":  "Chevron-Stack",
+        "spec":  "ch 1 12 6 2 0;ch 1 12 6 2 6 %60"
+    },
+    {
+        "category":  "Chevrons",
+        "name":  "Chevron-Quad",
+        "spec":  "ch 4 8 4 2 8 @180"
+    },
+    {
+        "category":  "Chevrons",
+        "name":  "Chevron-Dot",
+        "spec":  "ch 1 14 7 2 5 #39FF14;d 3"
+    },
+    {
+        "category":  "Chevrons",
+        "name":  "Chevron-Trio",
+        "spec":  "ch 3 8 5 2 8 #FF4655"
+    },
+    {
+        "category":  "Chevrons",
+        "name":  "Chevron-Wings",
+        "spec":  "ch 2 10 6 2 9 @90"
+    }
+]

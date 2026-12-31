@@ -1,0 +1,14 @@
+{
+  "passed": 7,
+  "checks": [
+    "Home renders live IPC telemetry, four quick links, session and history",
+    "Game EXE picker, save, launch, profile flags and history wiring",
+    "125 preset cards, search/empty state, selection, overlay/save commands, layer editor",
+    "Clip listing/search, recording/replay state controls, settings and video-player command",
+    "RU/EN and sampling interval persist after reload; update handler; Ctrl+1 navigation",
+    "All five routes remain usable at 800x600 and 1600x1000 without document overflow",
+    "No console errors or unhandled page errors"
+  ],
+  "errors": [],
+  "scope": "Headless Edge with an external test IPC harness; native commands checked separately. Telemetry values use the real native sample."
+}

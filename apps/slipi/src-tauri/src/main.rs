@@ -1,0 +1,193 @@
+//! SLIPI CONTROL Gaming Hub. Shared native services remain in norbanner-shell.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod discovery;
+mod features;
+mod hotkeys;
+mod slipi;
+mod verification;
+mod source_updates;
+use std::sync::Mutex;
+use tauri::{AppHandle, Manager};
+
+#[tauri::command]
+async fn pick_folder(window: tauri::WebviewWindow) -> Option<String> {
+    pick(window, None).await
+}
+#[tauri::command]
+async fn pick_game_exe(window: tauri::WebviewWindow) -> Option<String> {
+    pick(window, Some(("Game executable".into(), "*.exe".into()))).await
+}
+async fn pick(window: tauri::WebviewWindow, filter: Option<(String, String)>) -> Option<String> {
+    let owner = window.hwnd().ok()?.0 as isize;
+    tauri::async_runtime::spawn_blocking(move || {
+        pick_path(
+            owner,
+            filter
+                .as_ref()
+                .map(|(name, patterns)| (name.as_str(), patterns.as_str())),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+fn pick_path(owner: isize, filter: Option<(&str, &str)>) -> Option<String> {
+    use windows::{
+        Win32::{
+            Foundation::HWND,
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            },
+            UI::Shell::{
+                Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
+                IFileOpenDialog, SIGDN_FILESYSPATH,
+            },
+        },
+        core::{HSTRING, PCWSTR},
+    };
+    let filter = filter.map(|(name, patterns)| (HSTRING::from(name), HSTRING::from(patterns)));
+    // SAFETY: COM on this worker thread only, balanced by CoUninitialize; the
+    // strings outlive the dialog, and the returned path is freed once read.
+    unsafe {
+        let initialized =
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let picked = (|| {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            if let Some((name, patterns)) = &filter {
+                let types = [COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(name.as_ptr()),
+                    pszSpec: PCWSTR(patterns.as_ptr()),
+                }];
+                dialog.SetFileTypes(&types).ok()?;
+            } else {
+                let options = dialog.GetOptions().ok()?;
+                dialog
+                    .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+                    .ok()?;
+            }
+            dialog.Show(Some(HWND(owner as *mut _))).ok()?;
+            let path = dialog
+                .GetResult()
+                .ok()?
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .ok()?;
+            let text = path.to_string().ok();
+            CoTaskMemFree(Some(path.0 as *const _));
+            text
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        picked
+    }
+}
+
+#[tauri::command]
+fn open_system_settings(page: String) -> Result<(), String> {
+    let uri = match page.as_str() {
+        "gaming" => "ms-settings:gaming-gamemode",
+        "display" => "ms-settings:display",
+        "sound" => "ms-settings:sound",
+        _ => return Err("Unknown settings page".into()),
+    };
+    norbanner_shell::launcher::open(uri).map_err(|error| error.to_string())
+}
+fn focus_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+fn main() {
+    let mut builder = tauri::Builder::default();
+    if features::portable_root().is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            focus_main(app)
+        }));
+    }
+    let result=builder
+        .manage(Mutex::new(norbanner_shell::sysinfo::Sampler::default()))
+        .manage(features::RecorderState::default()).manage(features::ReplayState::default())
+        .manage(features::FpsRuntime::default()).manage(features::GameRuntime::default())
+        .setup(|app| {
+            verification::stage("setup entered");
+            let window_config=app.config().app.windows[0].clone();
+            let mut builder=tauri::WebviewWindowBuilder::from_config(app,&window_config)?;
+            builder=builder.data_directory(features::webview_data_dir(app.handle())).additional_browser_args(features::BROWSER_ARGS);
+            builder=builder.initialization_script("window.addEventListener('error',e=>window.__TAURI_INTERNALS__?.invoke('frontend_error',{message:String(e.message)}));window.addEventListener('unhandledrejection',e=>window.__TAURI_INTERNALS__?.invoke('frontend_error',{message:String(e.reason)}));");
+            verification::stage("creating webview");
+            let window=builder.build()?;
+            let _=window.show();
+            verification::stage("webview created");
+            if let Err(error)=features::migrate_legacy_data(app.handle().clone()) { eprintln!("SLIPI data import: {error}"); }
+            verification::stage("data loaded");
+            hotkeys::start(app.handle().clone());
+            verification::start_if_requested(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window,event| {
+            if window.label()=="main" { if let tauri::WindowEvent::CloseRequested{api,..}=event {
+                api.prevent_close();
+                let app=window.app_handle().clone();
+                tauri::async_runtime::spawn_blocking(move || { let _=features::clips_stop(app.state());let _=features::clips_replay_stop(app.state());app.exit(0); });
+            } }
+        })
+        .invoke_handler(tauri::generate_handler![
+            slipi::system_snapshot,
+            features::games_list,
+            features::games_save,
+            features::games_delete,
+            features::games_import,
+            features::games_export,
+            features::games_history,
+            features::games_running,
+            features::games_auto_tick,
+            features::crosshairs_list,
+            features::crosshairs_catalog,
+            features::crosshairs_save,
+            features::crosshairs_delete,
+            features::crosshair_overlay_set,
+            features::crosshair_overlay_is_enabled,
+            features::clips_list,
+            features::clips_settings,
+            features::clips_settings_save,
+            features::clips_folder_set,
+            features::clips_audio_devices,
+            features::clips_audio_settings,
+            features::clips_audio_settings_save,
+            features::clips_ffmpeg_available,
+            features::clips_ensure_ffmpeg,
+            features::clips_start,
+            features::clips_replay_start,
+            features::clips_replay_stop,
+            features::clips_replay_is_enabled,
+            features::clips_replay_save,
+            features::fps_overlay_set,
+            features::fps_overlay_is_enabled,
+            features::fps_current,
+            features::fps_widget_stats,
+            features::fps_widget_settings,
+            features::fps_widget_settings_save,
+            features::clips_stop,
+            features::clips_is_recording,
+            features::clips_open,
+            features::clips_open_location,
+            features::clips_thumbnail,
+            features::clips_duration,
+            features::clips_rename,
+            features::clips_delete,
+            features::games_launch,
+            discovery::games_discover,
+            features::crosshair_active,
+            hotkeys::hotkey_status,
+            verification::frontend_error,
+            source_updates::check_update,source_updates::install_update,
+            pick_folder,pick_game_exe,open_system_settings
+        ]).run(tauri::generate_context!());
+    if let Err(error) = result {
+        eprintln!("SLIPI CONTROL: {error}");
+    }
+}

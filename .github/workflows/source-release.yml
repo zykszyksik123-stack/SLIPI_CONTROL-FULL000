@@ -1,0 +1,64 @@
+name: Source ZIP release
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag, for example v0.3.1'
+        required: true
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/slipi/package-lock.json
+      - name: Check release repository and tag
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Use a stable vX.Y.Z tag' }
+          $config = Get-Content update-config.json -Raw | ConvertFrom-Json
+          if ($config.repository -cne $env:GITHUB_REPOSITORY) { throw 'Set update-config.json repository to this repository first' }
+          "RELEASE_VERSION=$($env:RELEASE_TAG.Substring(1))" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+      - name: Test source updater
+        run: node --test tests/source-update.test.mjs
+      - name: Install frontend dependencies
+        working-directory: apps/slipi
+        run: npm ci
+      - name: Test frontend
+        working-directory: apps/slipi
+        run: npm test
+      - name: Build frontend
+        working-directory: apps/slipi
+        run: npm run build
+      - name: Test and validate native code
+        run: cargo test --locked --release -p slipi-control
+      - name: Build native code for validation
+        run: cargo build --locked --release -p slipi-control
+      - name: Create ZIP and file manifest
+        shell: pwsh
+        run: node scripts/source-update.mjs pack --out "$env:RUNNER_TEMP/source-release" --version "$env:RELEASE_VERSION"
+      - name: Publish source assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes --title "SLIPI CONTROL $env:RELEASE_VERSION"
+            if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
+          }
+          gh release upload $env:RELEASE_TAG "$env:RUNNER_TEMP/source-release/SLIPI_CONTROL-$env:RELEASE_VERSION-source.zip" "$env:RUNNER_TEMP/source-release/latest-source.json" --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Asset upload failed (existing assets are not overwritten)' }

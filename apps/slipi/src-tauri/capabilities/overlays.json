@@ -1,0 +1,11 @@
+{
+  "identifier": "overlays",
+  "description": "Crosshair and FPS windows may subscribe to their design/stats events.",
+  "windows": [
+    "crosshair-overlay",
+    "fps-overlay"
+  ],
+  "permissions": [
+    "core:event:default"
+  ]
+}

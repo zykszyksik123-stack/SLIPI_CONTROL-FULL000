@@ -1,0 +1,11 @@
+[in#0 @ 0000021f33e19300] Capturing whole desktop as 1920x1080x32 at (0,0)
+[in#0/gdigrab @ 0000021f33e19300] Failed to capture image (error 5)
+[in#0/gdigrab @ 0000021f33e19300] Could not find codec parameters for stream 0 (Video: bmp, none, 1990668 kb/s): unspecified size
+Consider increasing the value for the 'analyzeduration' (0) and 'probesize' (5000000) options
+Input #0, gdigrab, from 'desktop':
+  Duration: N/A, bitrate: 1990668 kb/s
+  Stream #0:0: Video: bmp, none, 1990668 kb/s, 30 fps, 1000k tbr, 1000k tbn
+Output #0, mp4, to '<QA_PROFILE>\capture-check.mp4':
+[out#0/mp4 @ 0000021f33e3c800] Output file does not contain any stream
+Error opening output file <QA_PROFILE>\capture-check.mp4.
+Error opening output files: Invalid argument

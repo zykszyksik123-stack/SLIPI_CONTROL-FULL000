@@ -1,0 +1,17 @@
+/target
+apps/slipi/.tauri/
+node_modules/
+dist/
+# configuración local de cargo (ruta de compilación fuera de OneDrive)
+/.cargo/config.toml
+*.log
+ejemplos/**
+plan.md
+FIRMA-DE-CODIGO.md
+.tools/
+/plugins/*/target
+
+.slipi-updates/
+release/
+source-manifest.json
+apps/slipi/src-tauri/gen/

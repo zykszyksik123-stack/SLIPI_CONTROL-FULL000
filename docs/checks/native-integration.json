@@ -1,0 +1,97 @@
+{
+  "scope": "Integration run before the final FFmpeg argument fix and source ZIP updater. The final source tree passed compilation and unit tests; GUI rerun was unavailable in the automation environment.",
+  "passed": 18,
+  "checks": [
+    {
+      "name": "real CPU/RAM/disk/uptime",
+      "passed": true,
+      "detail": "cpu=0.88, RAM=26455994368/34284924928, disk=198916780032/238840442880, uptime=106544"
+    },
+    {
+      "name": "game save/import/export",
+      "passed": true,
+      "detail": "Normalized EXE, persisted JSON and merged without duplicates"
+    },
+    {
+      "name": "profile history",
+      "passed": true,
+      "detail": "History persisted"
+    },
+    {
+      "name": "launch game with working directory",
+      "passed": true,
+      "detail": "A real test EXE wrote its marker into the configured game directory"
+    },
+    {
+      "name": "detect running game",
+      "passed": true,
+      "detail": "Windows tasklist"
+    },
+    {
+      "name": "automatic game profile",
+      "passed": true,
+      "detail": "Some(\"slipi-test-game\")"
+    },
+    {
+      "name": "crosshair catalog",
+      "passed": true,
+      "detail": "125 presets"
+    },
+    {
+      "name": "crosshair save/load",
+      "passed": true,
+      "detail": "Native JSON persistence"
+    },
+    {
+      "name": "crosshair overlay shown",
+      "passed": true,
+      "detail": "Transparent click-through native window"
+    },
+    {
+      "name": "active crosshair persisted",
+      "passed": true,
+      "detail": "First-open design can be fetched from native storage"
+    },
+    {
+      "name": "crosshair overlay hidden",
+      "passed": true,
+      "detail": "Native visibility"
+    },
+    {
+      "name": "FPS widget settings persistence",
+      "passed": true,
+      "detail": "No PresentMon needed to edit/save widget preferences"
+    },
+    {
+      "name": "recording settings persistence",
+      "passed": true,
+      "detail": "FPS, bitrate, replay length and folder"
+    },
+    {
+      "name": "audio settings persistence",
+      "passed": true,
+      "detail": "Isolated settings, silent test recording"
+    },
+    {
+      "name": "clip duration",
+      "passed": true,
+      "detail": "FFmpeg read the actual MP4 duration"
+    },
+    {
+      "name": "clip thumbnail",
+      "passed": true,
+      "detail": "Generated from the recorded video"
+    },
+    {
+      "name": "clip rename/list",
+      "passed": true,
+      "detail": "Native file rename"
+    },
+    {
+      "name": "clip folder boundary",
+      "passed": true,
+      "detail": "Files outside the clip folder are rejected"
+    }
+  ],
+  "discoveredThenFixed": "FFmpeg input rejected thread_queue_size; option removed. Subsequent direct capture attempt reached gdigrab and was blocked by Windows error 5."
+}
