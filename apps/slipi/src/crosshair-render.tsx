@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 export type CrosshairDesign = {
   id: string; name: string; category?: string; favorite?: boolean; builtIn?: boolean; legacy?: unknown;
@@ -7,6 +7,54 @@ export type CrosshairDesign = {
 
 type Layer = Record<string, unknown>;
 export type CrosshairLayerModel = Layer;
+export type AnimationValue = number | string;
+export type CrosshairKeyframe = { Time: number; Value: AnimationValue };
+export type CrosshairTrack = { Layer: number; Property: string; Keyframes: CrosshairKeyframe[] };
+export type CrosshairAnimation = { Enabled: boolean; Duration: number; Trigger: "fire" | "aim" | "auto"; Activation: "hold" | "press"; Release: "reset" | "pause" | "reverse"; Loop: boolean; Tracks: CrosshairTrack[] };
+export const animatedProperties = ["FillColor", "FillOpacity", "FillBlur", "OutlineColor", "OutlineOpacity", "OutlineWidth", "OutlineBlur", "Length", "Thickness", "Gap", "Radius", "Size", "Rotation", "X", "Y", "Scale", "Rounding"] as const;
+export const defaultAnimation = (): CrosshairAnimation => ({ Enabled: false, Duration: 300, Trigger: "fire", Activation: "hold", Release: "reset", Loop: false, Tracks: [] });
+export const legacyOf = (design: CrosshairDesign): Record<string, unknown> => design.legacy && typeof design.legacy === "object" && !Array.isArray(design.legacy) ? design.legacy as Record<string, unknown> : {};
+export function crosshairAnimation(design: CrosshairDesign): CrosshairAnimation {
+  const value=legacyOf(design).Animation;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return defaultAnimation();
+  const raw=value as Record<string, unknown>, fallback=defaultAnimation();
+  const duration=Math.max(50, Math.min(60000, Number(raw.Duration) || 300));
+  const tracks:CrosshairTrack[]=Array.isArray(raw.Tracks) ? raw.Tracks.slice(0,128).flatMap((entry):CrosshairTrack[]=>{
+    if(!entry || typeof entry!=="object") return [];
+    const track=entry as Record<string,unknown>,index=Number(track.Layer),property=String(track.Property);
+    if(!Number.isInteger(index)||index<0||!animatedProperties.includes(property as typeof animatedProperties[number])||!Array.isArray(track.Keyframes))return [];
+    const colors=property.endsWith("Color");
+    const keyframes=track.Keyframes.slice(0,256).flatMap((item):CrosshairKeyframe[]=>{
+      if(!item||typeof item!=="object")return [];
+      const frame=item as Record<string,unknown>,time=Number(frame.Time),v=frame.Value;
+      if(!Number.isFinite(time)||(colors ? typeof v!=="string"||!/^#[0-9a-f]{6}$/i.test(v) : typeof v!=="number"||!Number.isFinite(v)))return [];
+      return [{Time:Math.max(0,Math.min(duration,time)),Value:v as AnimationValue}];
+    }).sort((a,b)=>a.Time-b.Time);
+    // The last keyframe at a given instant wins deterministically.
+    return [{Layer:index,Property:property,Keyframes:[...new Map(keyframes.map(frame=>[frame.Time,frame])).values()]}];
+  }) : [];
+  return {Enabled:raw.Enabled===true,Duration:duration,Trigger:["fire","aim","auto"].includes(String(raw.Trigger))?raw.Trigger as CrosshairAnimation["Trigger"]:fallback.Trigger,Activation:raw.Activation==="press"?"press":"hold",Release:["reset","pause","reverse"].includes(String(raw.Release))?raw.Release as CrosshairAnimation["Release"]:"reset",Loop:raw.Loop===true,Tracks:tracks};
+}
+export function setCrosshairAnimation(design:CrosshairDesign, animation:CrosshairAnimation):CrosshairDesign { return {...design,legacy:{...legacyOf(design),Animation:animation}}; }
+export function interpolateKeyframes(frames:CrosshairKeyframe[],time:number):AnimationValue|undefined {
+  if(!frames.length)return undefined;
+  if(time<=frames[0].Time)return frames[0].Value;
+  if(time>=frames[frames.length-1].Time)return frames[frames.length-1].Value;
+  const right=frames.findIndex(frame=>frame.Time>=time),a=frames[right-1],b=frames[right],ratio=(time-a.Time)/(b.Time-a.Time);
+  if(typeof a.Value==="number"&&typeof b.Value==="number")return a.Value+(b.Value-a.Value)*ratio;
+  if(typeof a.Value==="string"&&typeof b.Value==="string") {
+    const from=parseInt(a.Value.slice(1),16),to=parseInt(b.Value.slice(1),16);
+    return "#"+[16,8,0].map(shift=>Math.round(((from>>shift)&255)+(((to>>shift)&255)-((from>>shift)&255))*ratio).toString(16).padStart(2,"0")).join("");
+  }
+  return a.Value;
+}
+export function sampleCrosshairAnimation(design:CrosshairDesign,time:number):CrosshairDesign {
+  const animation=crosshairAnimation(design);
+  if(!animation.Enabled||!animation.Tracks.length)return design;
+  const layers=layersOf(design).map(layer=>({...layer}));
+  for(const track of animation.Tracks){const value=interpolateKeyframes(track.Keyframes,Math.max(0,Math.min(animation.Duration,time)));if(layers[track.Layer]&&value!==undefined)layers[track.Layer][track.Property]=value;}
+  return {...design,legacy:{...legacyOf(design),Layers:layers}};
+}
 const number = (l: Layer, key: string, fallback: number) => { const n = Number(l[key] ?? fallback); return Number.isFinite(n) ? n : fallback; };
 const str = (l: Layer, key: string, fallback: string) => typeof l[key] === "string" ? l[key] as string : fallback;
 const bool = (l: Layer, key: string, fallback: boolean) => typeof l[key] === "boolean" ? l[key] as boolean : fallback;
@@ -56,34 +104,79 @@ export function addCrosshairLayer(design: CrosshairDesign, type: string): Crossh
 export function removeCrosshairLayer(design: CrosshairDesign, index: number): CrosshairDesign {
   if (layersOf(design)[index]?.Locked === true) return design;
   const layers=layersOf(design).filter((_,i)=>i!==index);const base=design.legacy&&typeof design.legacy==="object"&&!Array.isArray(design.legacy)?design.legacy as Record<string,unknown>:{};
-  return {...design,legacy:{...base,Layers:layers}};
+  const animation=crosshairAnimation(design);
+  return {...design,legacy:{...base,Layers:layers,...(base.Animation?{Animation:{...animation,Tracks:animation.Tracks.filter(track=>track.Layer!==index).map(track=>({...track,Layer:track.Layer>index?track.Layer-1:track.Layer}))}}:{})}};
+}
+
+export function moveCrosshairLayer(design:CrosshairDesign,from:number,to:number):CrosshairDesign {
+  const layers=[...layersOf(design)];if(from===to||!layers[from]||to<0||to>=layers.length||layers[from].Locked===true)return design;
+  const order=layers.map((_,i)=>i),[moved]=order.splice(from,1);order.splice(to,0,moved);
+  const base=legacyOf(design),animation=crosshairAnimation(design);
+  return {...design,legacy:{...base,Layers:order.map(i=>layers[i]),...(base.Animation?{Animation:{...animation,Tracks:animation.Tracks.map(track=>({...track,Layer:order.indexOf(track.Layer)})).filter(track=>track.Layer>=0)}}:{})}};
 }
 
 function polygon(points: [number,number][]) { return points.map(([x,y],i)=>`${i?"L":"M"}${x},${y}`).join(" ")+" Z"; }
-function LayerShape({ layer, designColor }: { layer: Layer; designColor: string }): ReactNode {
+function LayerShape({ layer, designColor, pass="fill" }: { layer: Layer; designColor: string; pass?:"fill"|"outline" }): ReactNode {
   const raw = layer.Type; const type = typeof raw === "number" ? (typeNames[raw] || "Cross") : String(raw || "Cross");
-  const count=Math.max(1,Math.min(36,number(layer,"Count",4))), len=number(layer,"Length",6), thick=number(layer,"Thickness",2), gap=number(layer,"Gap",3), size=number(layer,"Size",4), radius=number(layer,"Radius",12);
-  const fill=str(layer,"FillColor",designColor), opacity=Math.max(0,Math.min(1,number(layer,"FillOpacity",1))), outline=str(layer,"OutlineColor","#000000"), outlineWidth=number(layer,"OutlineWidth",0);
-  const base={fill,fillOpacity:opacity,stroke:outlineWidth>0?outline:"none",strokeOpacity:number(layer,"OutlineOpacity",1),strokeWidth:outlineWidth*2,strokeLinejoin:"round" as const,strokeLinecap:"round" as const,paintOrder:"stroke" as const};
+  const count=Math.round(Math.max(1,Math.min(36,number(layer,"Count",4)))), len=Math.max(0,number(layer,"Length",6)), thick=Math.max(0,number(layer,"Thickness",2)), gap=Math.max(0,number(layer,"Gap",3)), size=Math.max(0,number(layer,"Size",4)), radius=Math.max(.001,number(layer,"Radius",12));
+  const outlining=pass==="outline",outlineWidth=Math.max(0,number(layer,"OutlineWidth",0));
+  if(outlining&&outlineWidth===0)return null;
+  const fill=outlining?str(layer,"OutlineColor","#000000"):str(layer,"FillColor",designColor),opacity=Math.max(0,Math.min(1,number(layer,outlining?"OutlineOpacity":"FillOpacity",1)));
+  const base={fill:outlining?"none":fill,stroke:outlining?fill:"none",strokeWidth:outlining?outlineWidth*2:0,strokeLinejoin:"round" as const,strokeLinecap:"round" as const};
   const rect=(x:number,y:number,w:number,h:number,key:number)=> <rect key={key} x={x} y={y} width={w} height={h} rx={number(layer,"Rounding",0)*Math.min(w,h)/2} {...base}/>;
-  const path=(d:string,key:number,stroke=thick,style="Solid")=> <path key={key} d={d} fill="none" stroke={fill} strokeOpacity={opacity} strokeWidth={stroke} strokeLinecap={number(layer,"Rounding",0)>0?"round":"butt"} strokeDasharray={style==="Dashed"?`${stroke*3} ${stroke*2}`:style==="Dotted"?`0 ${stroke*2}`:undefined} />;
+  const path=(d:string,key:number,stroke=thick,style="Solid",transform?:string)=> <path key={key} d={d} transform={transform} fill="none" stroke={fill} strokeWidth={stroke+(outlining?outlineWidth*2:0)} strokeLinejoin="round" strokeLinecap={style==="Dotted"||number(layer,"Rounding",0)>0?"round":"butt"} strokeDasharray={style==="Dashed"?`${stroke*3} ${stroke*2}`:style==="Dotted"?`0 ${Math.max(.1,stroke*2)}`:undefined} />;
   const shapes: ReactNode[]=[];
-  if(type==="Cross") for(let i=0;i<count;i++){if(str(layer,"Variant","")==="T"&&i===0)continue;const d=`M${-thick/2},${-gap} h${thick} v${-len} h${-thick} Z`;shapes.push(<path key={i} d={d} transform={`rotate(${i*360/count})`} {...base}/>);}
+  if(type==="Cross") for(let i=0;i<count;i++){if(str(layer,"Variant","")==="T"&&i===0)continue;shapes.push(<g key={i} transform={`rotate(${i*360/count})`}>{rect(-thick/2,-gap-len,thick,len,i)}</g>);}
   else if(type==="Lines") for(let i=0;i<count;i++)shapes.push(rect(-len/2,gap+i*(thick+number(layer,"Spacing",4)),len,thick,i));
   else if(type==="Circle") shapes.push(path(`M ${radius} 0 A ${radius} ${radius} 0 1 1 ${-radius} 0 A ${radius} ${radius} 0 1 1 ${radius} 0`,0,thick,str(layer,"LineStyle","Solid")));
   else if(type==="Dot") for(let i=0;i<count;i++){const a=i*2*Math.PI/count;const r=count===1?0:radius;shapes.push(rect(Math.cos(a)*r-size/2,Math.sin(a)*r-size/2,size,size,i));}
   else if(type==="Square") { if(thick<=0)shapes.push(rect(-size/2,-size/2,size,size,0)); else shapes.push(path(`M${-size/2},${-size/2} H${size/2} V${size/2} H${-size/2} Z`,0,thick)); }
-  else if(type==="Triangle") for(let i=0;i<count;i++){const h=size/Math.sqrt(3);const d=polygon([[0,-h],[h*.866,h/2],[-h*.866,h/2]]);shapes.push(<path key={i} d={d} transform={`translate(0 ${-radius}) rotate(${i*360/count})`} {...base}/>);}
+  else if(type==="Triangle") for(let i=0;i<count;i++){const h=size/Math.sqrt(3);const d=polygon([[0,-h],[h*.866,h/2],[-h*.866,h/2]]);shapes.push(<path key={i} d={d} transform={`rotate(${i*360/count}) translate(0 ${count===1?0:-radius})`} {...base}/>);}
   else if(type==="Arrows") for(let i=0;i<count;i++){const out=str(layer,"Variant","")==="Out";const tip=out?gap+len:gap, back=out?gap:gap+len;const d=polygon([[0,-tip],[size/2,-back],[-size/2,-back]]);shapes.push(<path key={i} d={d} transform={`rotate(${i*360/count})`} {...base}/>);}
-  else if(type==="Chevron") for(let i=0;i<count;i++)shapes.push(path(`M${-size/2},${gap+len} L0,${gap} L${size/2},${gap+len}`,i,thick));
-  else if(type==="Brackets") { const variant=str(layer,"Variant","Round");if(variant==="Corner"){const h=size/2;for(const [sx,sy] of [[-1,-1],[1,-1],[1,1],[-1,1]])shapes.push(path(`M${sx*h},${sy*(h-len)} L${sx*h},${sy*h} L${sx*(h-len)},${sy*h}`,sx*sy,thick));}else if(variant==="Square"){for(const s of [-1,1])shapes.push(path(`M${s*gap},${-size/2} L${s*(gap+len)},${-size/2} L${s*(gap+len)},${size/2} L${s*gap},${size/2}`,s,thick));}else {const sweep=Math.min(len,179);for(const start of [90-sweep/2,270-sweep/2]){const a=start*Math.PI/180,b=(start+sweep)*Math.PI/180;shapes.push(path(`M${radius*Math.cos(a)},${radius*Math.sin(a)} A${radius},${radius} 0 0 1 ${radius*Math.cos(b)},${radius*Math.sin(b)}`,start,thick));}}}
-  else if(type==="Segments") {const segments=Math.max(1,Math.min(36,number(layer,"Segments",4))), sweep=Math.min(359.9,360/segments-gap/(2*Math.PI*radius)*360);for(let i=0;i<segments;i++){const a=(i*360/segments-sweep/2)*Math.PI/180,b=(i*360/segments+sweep/2)*Math.PI/180;shapes.push(path(`M${radius*Math.cos(a)},${radius*Math.sin(a)} A${radius},${radius} 0 ${sweep>180?1:0} 1 ${radius*Math.cos(b)},${radius*Math.sin(b)}`,i,thick));}}
+  else if(type==="Chevron") for(let i=0;i<count;i++)shapes.push(path(`M${-size/2},${gap+len} L0,${gap} L${size/2},${gap+len}`,i,thick,"Solid",`rotate(${i*360/count})`));
+  else if(type==="Brackets") { const variant=str(layer,"Variant","Round");if(variant==="Corner"){const h=size/2;[[-1,-1],[1,-1],[1,1],[-1,1]].forEach(([sx,sy],i)=>shapes.push(path(`M${sx*h},${sy*(h-len)} L${sx*h},${sy*h} L${sx*(h-len)},${sy*h}`,i,thick)));}else if(variant==="Square"){for(const s of [-1,1])shapes.push(path(`M${s*gap},${-size/2} L${s*(gap+len)},${-size/2} L${s*(gap+len)},${size/2} L${s*gap},${size/2}`,s,thick));}else {const sweep=Math.min(len,179);for(const start of [90-sweep/2,270-sweep/2]){const a=start*Math.PI/180,b=(start+sweep)*Math.PI/180;shapes.push(path(`M${radius*Math.cos(a)},${radius*Math.sin(a)} A${radius},${radius} 0 0 1 ${radius*Math.cos(b)},${radius*Math.sin(b)}`,start,thick));}}}
+  else if(type==="Segments"||type==="Arcs") {const segments=type==="Arcs"?count:Math.round(Math.max(1,Math.min(36,number(layer,"Segments",4)))), sweep=Math.max(.01,Math.min(359.9,360/segments-(type==="Arcs"?Math.max(0,number(layer,"SegmentGap",40)):gap/(2*Math.PI*radius)*360)));for(let i=0;i<segments;i++){const a=(i*360/segments-sweep/2)*Math.PI/180,b=(i*360/segments+sweep/2)*Math.PI/180;shapes.push(path(`M${radius*Math.cos(a)},${radius*Math.sin(a)} A${radius},${radius} 0 ${sweep>180?1:0} 1 ${radius*Math.cos(b)},${radius*Math.sin(b)}`,i,thick));}}
   else if(type==="Custom"&&Array.isArray(layer.Points)){const pts=layer.Points.filter((p):p is [number,number]=>Array.isArray(p)&&p.length>=2&&Number.isFinite(Number(p[0]))&&Number.isFinite(Number(p[1]))).map(p=>[Number(p[0]),Number(p[1])] as [number,number]);if(pts.length>1)shapes.push(<path key="custom" d={polygon(pts)} {...base}/>);}
-  return <g style={{filter:number(layer,"FillBlur",0)>0?`blur(${Math.min(30,number(layer,"FillBlur",0))}px)`:undefined}}>{shapes}</g>;
+  const blur=Math.max(0,Math.min(30,number(layer,outlining?"OutlineBlur":"FillBlur",0)));
+  return <g opacity={opacity} style={{filter:blur>0?`blur(${blur}px)`:undefined}}>{shapes}</g>;
 }
 
-export function CrosshairParts({ design }: { design: CrosshairDesign }) {
-  const layers=layersOf(design);
-  const legacy=design.legacy&&typeof design.legacy==="object"?design.legacy as Record<string,unknown>:{};const display=legacy.Display&&typeof legacy.Display==="object"?legacy.Display as Record<string,unknown>:{};
-  return <svg className="slipi-crosshair-svg" viewBox="0 0 160 160" preserveAspectRatio="xMidYMid meet" aria-hidden="true"><g opacity={Math.max(0,Math.min(1,number(display,"Opacity",1)))} transform={`translate(${80+number(display,"OffsetX",0)} ${80+number(display,"OffsetY",0)}) scale(${number(display,"Scale",1)})`}>{layers.filter((layer)=>bool(layer,"Visible",true)).map((layer,index)=><g key={index} transform={`translate(${number(layer,"X",0)} ${number(layer,"Y",0)}) rotate(${number(layer,"Rotation",0)}) scale(${number(layer,"ScaleX",1)*number(layer,"Scale",1)} ${number(layer,"ScaleY",1)*number(layer,"Scale",1)}) rotate(${number(layer,"Angle",0)})`}><LayerShape layer={layer} designColor={design.color}/></g>)}</g>{design.pixels?.map(([x,y])=><rect key={`p-${x}-${y}`} x={80+(x-7)*4} y={80+(y-7)*4} width="4" height="4" fill={design.color}/>)}</svg>;
+export function useCrosshairAnimationTime(design:CrosshairDesign,animate:boolean) {
+  const [time,setTime]=useState(0),key=JSON.stringify(crosshairAnimation(design));
+  useEffect(()=>{
+    const animation=JSON.parse(key) as CrosshairAnimation;
+    setTime(0);
+    if(!animate||!animation.Enabled||!animation.Tracks.length)return;
+    let frame=0,previous=0,current=0,direction=1,playing=false,pressed=false,disposed=false;
+    const tick=(now:number)=>{
+      if(disposed||!playing)return;
+      const elapsed=previous?Math.min(100,now-previous):0;previous=now;
+      if(document.visibilityState!=="hidden"){
+        current+=elapsed*direction;
+        if(direction>0&&current>=animation.Duration){if(animation.Loop&&(animation.Trigger==="auto"||pressed||animation.Activation==="press"))current%=animation.Duration;else {current=animation.Duration;playing=false;}}
+        if(direction<0&&current<=0){current=0;playing=false;}
+        setTime(current);
+      }
+      if(playing)frame=requestAnimationFrame(tick);
+    };
+    const play=()=>{if(!playing){playing=true;previous=0;frame=requestAnimationFrame(tick);}};
+    const event=(value:Event)=>{
+      const detail=(value as CustomEvent<{trigger:string;pressed:boolean}>).detail;
+      if(!detail||detail.trigger!==animation.Trigger)return;
+      if(detail.pressed){if(pressed)return;pressed=true;direction=1;if(animation.Activation==="press"||current>=animation.Duration)current=0;play();}
+      else {pressed=false;if(animation.Activation!=="hold")return;if(animation.Release==="reverse"){direction=-1;play();}else {playing=false;cancelAnimationFrame(frame);if(animation.Release==="reset"){current=0;setTime(0);}}}
+    };
+    if(animation.Trigger==="auto")play();
+    window.addEventListener("slipi-crosshair-trigger",event);
+    return()=>{disposed=true;playing=false;cancelAnimationFrame(frame);window.removeEventListener("slipi-crosshair-trigger",event);};
+  },[key,animate]);
+  return time;
+}
+
+export function CrosshairParts({ design, animate=false, timeMs }: { design: CrosshairDesign; animate?:boolean; timeMs?:number }) {
+  const runningTime=useCrosshairAnimationTime(design,animate&&timeMs===undefined);
+  const rendered=(animate||timeMs!==undefined)?sampleCrosshairAnimation(design,timeMs??runningTime):design;
+  const layers=layersOf(rendered),legacy=legacyOf(rendered),display=legacy.Display&&typeof legacy.Display==="object"?legacy.Display as Record<string,unknown>:{};
+  const half=display.HalfPixel===true?.5:0, mask=str(display,"ColorMask","#ffffff");
+  return <svg className="slipi-crosshair-svg" viewBox="0 0 160 160" preserveAspectRatio="xMidYMid meet" aria-hidden="true"><g opacity={Math.max(0,Math.min(1,number(display,"Opacity",1)))} transform={`translate(${80+number(display,"OffsetX",0)+half} ${80+number(display,"OffsetY",0)+half}) scale(${Math.max(.01,number(display,"Scale",1))})`}>{layers.filter((layer)=>bool(layer,"Visible",true)).map((source,index)=>{const layer=mask.toLowerCase()!=="#ffffff"?{...source,FillColor:mask}:source;return <g key={index} transform={`translate(${number(layer,"X",0)} ${number(layer,"Y",0)}) rotate(${number(layer,"Rotation",0)}) scale(${number(layer,"ScaleX",1)*number(layer,"Scale",1)} ${number(layer,"ScaleY",1)*number(layer,"Scale",1)}) rotate(${number(layer,"Angle",0)})`}><LayerShape layer={layer} designColor={rendered.color} pass="outline"/><LayerShape layer={layer} designColor={rendered.color}/></g>;})}{rendered.pixels?.map(([x,y])=><rect key={`p-${x}-${y}`} x={(x-7)*4} y={(y-7)*4} width="4" height="4" fill={mask.toLowerCase()!=="#ffffff"?mask:rendered.color}/>)}</g></svg>;
 }

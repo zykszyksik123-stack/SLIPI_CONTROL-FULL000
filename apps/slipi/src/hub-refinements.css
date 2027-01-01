@@ -1,0 +1,37 @@
+/* Shared design tokens and responsive polish for every feature page. */
+.slipi-shell button.slipi-primary,.slipi-shell button.slipi-secondary,.slipi-shell button.slipi-danger{font:inherit;font-size:12px;border-radius:9px;padding:9px 13px;min-height:35px;cursor:pointer;transition:background .16s,border-color .16s,box-shadow .16s}.slipi-shell button.slipi-primary{border:1px solid #b886ed!important;background:linear-gradient(115deg,#9165d9,#7043ac)!important;color:#fff!important;box-shadow:0 5px 18px #8246ba30}.slipi-shell button.slipi-secondary{border:1px solid #493751;background:#201627;color:#d8c9e5}.slipi-shell button.slipi-danger{border:1px solid #a94b6b;background:#6e294b;color:#ffe3ed}.slipi-shell button.slipi-primary:hover,.slipi-shell button.slipi-secondary:hover{filter:brightness(1.13)}.slipi-shell button:disabled{cursor:default;filter:none}
+.slipi-shell{--accent:#9b7be9;--glow:#c0a6fc;--muted:#a29aaf;background:radial-gradient(ellipse at 95% -20%,#34204d77,transparent 46%),#0c0b11;grid-template-columns:205px minmax(0,1fr)}
+.slipi-nav{background:linear-gradient(175deg,#15111d,#0e0c13);border-color:#2c2536;gap:38px;padding-top:29px}
+.slipi-brand-mark{color:#c394ff!important;background:transparent!important;border:0!important;box-shadow:none!important;width:39px!important;height:39px!important;filter:drop-shadow(0 0 11px #9b61df44)}
+.slipi-brand-mark svg{width:39px;height:39px}.slipi-brand b{letter-spacing:.17em}.slipi-brand small{letter-spacing:.24em}
+.slipi-nav nav button{min-height:46px;border-radius:10px}.slipi-nav nav button[aria-current=page]{background:linear-gradient(100deg,#573780,#352143);border-color:#79519f66;box-shadow:inset 0 1px #fff1}
+.slipi-nav nav button[aria-current=page]:before{background:#c09aff;box-shadow:0 0 12px #b682ff66}
+.slipi-main{padding-inline:28px}.slipi-topbar{height:58px;border-bottom:1px solid #ffffff05;margin-bottom:11px}
+.slipi-panel{border-color:#33293e;background:linear-gradient(145deg,#1b1522,#131019);box-shadow:0 10px 30px #0000000c;border-radius:16px;padding:23px}
+.slipi-page-head{margin:14px 0 25px}.slipi-page-head h1{font-size:29px;letter-spacing:-.035em}.slipi-page-head p{font-size:12px;max-width:650px;line-height:1.7}
+.slipi-panel h2{font-size:16px}.slipi-panel h3{font-size:13px}.slipi-panel button,.slipi-feature-card button{min-height:36px;padding:8px 13px;border-radius:8px;background:#30223f;border-color:#594167;font-size:11px}
+.slipi-panel button:hover,.slipi-feature-card button:hover{background:#453054;border-color:#9673ae}.slipi-panel .slipi-secondary{background:#1c1624;border-color:#46364f;color:#cdbddc}
+.slipi-shell button{transition:background .16s,border-color .16s,color .16s,box-shadow .16s;touch-action:manipulation}
+.slipi-shell button:focus-visible,.slipi-shell input:focus-visible,.slipi-shell select:focus-visible,.slipi-shell summary:focus-visible{outline:2px solid #bd97ff;outline-offset:3px}
+.slipi-shell input:not([type=range]):not([type=checkbox]):not([type=color]),.slipi-shell select,.slipi-shell textarea{border-color:#42354e;background:#110e17;color:#e2d9ec;min-height:37px}
+.slipi-shell input::placeholder{color:#81728d}.slipi-shell input[type=range]{accent-color:#9b80e6}.slipi-shell input[type=checkbox]{accent-color:#9b80e6}
+.slipi-feature-card{border-color:#382c43;background:linear-gradient(140deg,#20192a,#16111e);border-radius:15px}.slipi-feature-card:hover{border-color:#78618a;box-shadow:0 12px 22px #0002;transform:translateY(-2px)}
+.slipi-game-flags{gap:6px}.slipi-game-flags button{font-size:10px;min-height:34px;background:#17121e;color:#aa9ab8}.slipi-game-flags button.is-enabled{background:#37234c;border-color:#8863a3;color:#e8d8f9}
+.slipi-hero{background:radial-gradient(ellipse at 85% 45%,#784caa35,transparent 47%),linear-gradient(115deg,#24162f,#14101f);border-color:#4b355d;min-height:310px;border-radius:20px}
+.slipi-hero h1{font-size:45px}.slipi-hero h1 em{background:linear-gradient(90deg,#e0c5ff,#ae79e7);background-clip:text}.slipi-hero-copy>p{color:#c0b0cb}
+.slipi-delta-scene{position:absolute;right:7%;top:0;width:34%;display:grid;place-items:center;filter:none;animation:none}
+.slipi-delta-scene>i{position:absolute;width:90%;aspect-ratio:1;border:1px solid #bb86eb22;border-radius:50%;transform:rotateX(57deg) rotate(-24deg)}
+.slipi-delta-scene>i:nth-child(2){width:108%;transform:rotateX(60deg) rotate(34deg);border-style:dashed;opacity:.6}
+.slipi-delta-hero{width:78%;max-height:230px;color:#be88f5;filter:drop-shadow(0 0 27px #a163d655);transform:rotate(-6deg)}
+.slipi-delta-scene>span{position:absolute;bottom:30px;color:#8f6aa5;letter-spacing:.26em;font-size:8px}
+.slipi-metric{border-color:#392c44;background:linear-gradient(125deg,#201629,#15111d);border-radius:14px}.slipi-metric:after{opacity:.45}
+.slipi-home-grid{gap:16px}.slipi-session-tools>button{border-color:#33253f;background:#15101c}.slipi-panel .slipi-actions button{background:#24192f;border-color:#40304e}
+.slipi-installation details{margin-top:16px;color:#a393af;font-size:11px}.slipi-installation summary{cursor:pointer}.slipi-installation code{display:block;margin-top:9px;overflow-wrap:anywhere;color:#c7b6d4}
+.slipi-page{animation:hubPageEnter .2s ease-out both}.slipi-inline-status{padding:10px 13px;border:1px solid #60416e66;border-radius:8px;background:#25162f66;font-size:12px;overflow-wrap:anywhere}
+.slipi-toast{max-width:min(500px,calc(100vw - 36px));z-index:1000;overflow-wrap:anywhere}
+@keyframes hubPageEnter{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+@media(min-width:1600px){.slipi-main{padding-inline:38px}.slipi-hero{min-height:338px}.slipi-hero h1{font-size:52px}.slipi-delta-hero{max-height:250px}}
+@media(max-width:1100px){.slipi-shell{grid-template-columns:176px minmax(0,1fr)}.slipi-main{padding-inline:21px}.slipi-nav{padding-inline:12px}.slipi-panel{padding:18px}.slipi-hero h1{font-size:38px}}
+@media(max-width:940px){.slipi-shell{grid-template-columns:70px minmax(0,1fr)}.slipi-nav{padding-inline:9px}.slipi-brand-mark{width:37px!important}.slipi-main{padding-inline:18px}.slipi-hero h1{font-size:36px}.slipi-delta-scene{right:3%;width:35%}}
+@media(max-width:760px){.slipi-home-grid{grid-template-columns:1fr}.slipi-panel{padding:16px}.slipi-main{padding-inline:15px}.slipi-hero-copy{width:78%}.slipi-delta-scene{opacity:.24;right:-12%;width:54%}.slipi-hero h1{font-size:34px}.slipi-card-actions>input{max-width:100%;min-width:0}.slipi-setting{gap:12px}}
+@media(prefers-reduced-motion:reduce){.slipi-shell *{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}

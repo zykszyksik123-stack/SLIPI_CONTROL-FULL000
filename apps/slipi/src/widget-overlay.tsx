@@ -1,0 +1,20 @@
+import {useEffect,useRef,useState} from "react";
+import {invoke} from "@tauri-apps/api/core";
+import {listen} from "@tauri-apps/api/event";
+import {getCurrentWindow} from "@tauri-apps/api/window";
+import {getPreference} from "./preferences";
+import {DeltaLogo} from "./branding";
+import type {WidgetConfig} from "./widget-settings";
+import "./widget.css";
+type Stats={cpu:number|null;gpu:number|null;ram:number|null;ping:number|null};
+export function WidgetOverlay({language}:{language?:"ru"|"en"}){
+ const ru=(language||getPreference("slipi.language")||"ru")==="ru";const [settings,setSettings]=useState<WidgetConfig|null>(null),[stats,setStats]=useState<Stats|null>(null),[fps,setFps]=useState<number|null>(null),[error,setError]=useState("");const moved=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
+ useEffect(()=>{let live=true;let timer:ReturnType<typeof setTimeout>;const disposers:Array<()=>void>=[];document.documentElement.classList.add("slipi-widget-document");document.body.classList.add("slipi-widget-document");
+ void invoke<WidgetConfig>("fps_widget_settings").then(v=>{if(live)setSettings(v);}).catch(e=>setError(String(e)));
+ void listen<WidgetConfig>("slipi-widget-settings",e=>{if(live)setSettings(e.payload);}).then(fn=>{if(live)disposers.push(fn);else fn();});
+ void getCurrentWindow().onMoved(e=>{clearTimeout(moved.current);moved.current=setTimeout(()=>{void invoke("fps_widget_position_save",{x:e.payload.x,y:e.payload.y}).catch(e=>{if(live)setError(String(e));});},350);}).then(fn=>{if(live)disposers.push(fn);else fn();});
+ const tick=async()=>{try{const visible=await invoke<boolean>("fps_overlay_is_enabled");if(visible){const [next,value,system]=await Promise.all([invoke<{gpuPercent:number|null;pingMs:number|null}>("fps_widget_stats"),invoke<number|null>("fps_current"),invoke<{cpu:number;cpu_available:boolean;memory_used:number;memory_total:number}>("system_snapshot")]);if(live){setStats({cpu:system.cpu_available?system.cpu*100:null,ram:system.memory_total>0?system.memory_used/system.memory_total*100:null,gpu:next.gpuPercent,ping:next.pingMs});setFps(value);}}}catch(e){if(live)setError(String(e));}if(live)timer=setTimeout(tick,2000);};void tick();return()=>{live=false;clearTimeout(timer);clearTimeout(moved.current);disposers.forEach(fn=>fn());document.documentElement.classList.remove("slipi-widget-document");document.body.classList.remove("slipi-widget-document");};},[]);
+ const act=(action:string)=>void invoke("fps_widget_action",{action}).then(()=>setError("")).catch(e=>setError(String(e)));
+ if(!settings)return null;
+ return <div className={`slipi-game-widget theme-${settings.theme}`} style={{opacity:settings.alpha/255,fontSize:settings.size,zoom:settings.scale,width:330}}><header onPointerDown={e=>{if(settings.editing&&!settings.pinned&&e.button===0)void getCurrentWindow().startDragging().catch(e=>setError(String(e)));}}><DeltaLogo/><strong>SLIPI CONTROL</strong>{settings.editing?<button aria-label={ru?"Закончить редактирование":"Finish editing"} onClick={()=>void invoke("fps_widget_edit_set",{enabled:false}).catch(e=>setError(String(e)))}>✓</button>:<i/>}</header><div className="slipi-widget-readings">{(["fps","cpu","gpu","ram","ping"] as const).filter(key=>settings[key]).map(key=>{const value=key==="fps"?fps:stats?.[key];return <div key={key}><span>{key.toUpperCase()}</span><b>{value==null?"—":`${Math.round(value)}${key==="fps"?"":key==="ping"?" ms":"%"}`}</b></div>;})}</div>{settings.editing?<><small>{settings.pinned?(ru?"Положение закреплено":"Position locked"):(ru?"Перетащите за заголовок":"Drag the header to move")}</small>{settings.actions?<div className="slipi-widget-actions"><button onClick={()=>act("record")}>{ru?"Запись / стоп":"Record / stop"}</button><button onClick={()=>act("replay")}>{ru?"Повтор":"Replay"}</button><button onClick={()=>act("crosshair")}>{ru?"Прицел":"Crosshair"}</button><button onClick={()=>act("main")}>{ru?"Открыть":"Open"}</button></div>:null}</>:null}{error?<small role="alert">{error}</small>:null}</div>;
+}

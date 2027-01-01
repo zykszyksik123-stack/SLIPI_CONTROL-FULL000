@@ -16,7 +16,7 @@ const server=http.createServer((request,response)=>{
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 let browser;
 try {
-  browser=await chromium.launch({channel:'msedge',headless:true});
+  browser=await chromium.launch({channel:'msedge',headless:true,args:["--disable-gpu","--disable-gpu-sandbox","--in-process-gpu"]});
   const page=await browser.newPage({viewport:{width:1280,height:840}}),errors=[];
   page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error')errors.push(m.text());});
   await page.addInitScript(()=>{
@@ -30,7 +30,7 @@ try {
         if(command==='check_update'){state.checks++;return state.available?{version:'0.3.9',notes:null}:null;}
         if(command==='install_update'){state.installs.push(args);if(state.fail)throw Error('Build tools unavailable');return new Promise(()=>{});}
         if(command==='update_app_ready'){state.readyCalls++;return null;}
-        if(command==='hotkey_status'||command==='games_list'||command==='games_history'||command==='clips_list')return [];
+        if(command==='hotkey_status'||command==='games_list'||command==='games_history'||command==='clips_list'||command==='clips_recent'||command==='hotkey_settings')return [];
         if(command==='games_auto_tick')return {game:null,title:null};
         if(command==='system_snapshot')throw Error('No telemetry in update-only UI test');
         if(command==='plugin:event|listen')return ++id;
@@ -39,7 +39,8 @@ try {
       }
     };
   });
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  await page.route('http://slipi.test/**',async route=>{const name=path.resolve(root,'.'+new URL(route.request().url()).pathname.replace(/\/$/,'/index.html'));if(!name.startsWith(root+path.sep)){await route.abort();return;}await route.fulfill({path:name,contentType:name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html'});});
+  await page.goto('http://slipi.test/');
   await page.locator('nav').getByRole('button',{name:'Настройки',exact:true}).click();
   const check=page.getByRole('button',{name:'Проверить обновления',exact:true});
   await check.click();const dialog=page.getByRole('dialog');await dialog.waitFor();

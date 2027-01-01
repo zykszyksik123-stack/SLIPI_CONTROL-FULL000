@@ -198,8 +198,20 @@ async fn run(
         size: 15,
         alpha: 180,
         position: 2,
+        ..Default::default()
     };
-    fps_widget_settings_save(widget)?;
+    fps_widget_settings_save(app.clone(),widget).await?;
+    crosshair_overlay_set(app.clone(),true,Some(design.clone())).await?;
+    for _ in 0..4 {
+        fps_overlay_set(app.clone(),true).await?;
+        fps_widget_edit_set(app.clone(),true).await?;
+        fps_widget_edit_set(app.clone(),false).await?;
+        fps_overlay_set(app.clone(),false).await?;
+    }
+    check(results,"repeated widget edit/show/hide preserves crosshair",crosshair_overlay_is_enabled(app.clone()) && crosshair_active(app.clone())?.is_some_and(|value|value.id==design.id),"Four native window cycles, both overlays coexist");
+    let responsive=crate::slipi::system_snapshot(app.clone()).await.is_ok() && games_list(app.clone()).is_ok();
+    check(results,"native commands after widget",responsive,"Telemetry and saved profiles remain accessible after overlay interactions");
+    crosshair_overlay_set(app.clone(),false,None).await?;
     check(
         results,
         "FPS widget settings persistence",
@@ -290,13 +302,13 @@ async fn run(
     check(
         results,
         "clip duration",
-        clips_duration(app.clone(), file.clone())?.is_some_and(|n| n >= 1),
+        clips_duration(app.clone(), file.clone()).await?.is_some_and(|n| n >= 1),
         "FFmpeg read the actual MP4 duration",
     );
     check(
         results,
         "clip thumbnail",
-        clips_thumbnail(app.clone(), file.clone())?
+        clips_thumbnail(app.clone(), file.clone()).await?
             .is_some_and(|s| s.starts_with("data:image/png;base64,")),
         "Generated from the local test MP4 (synthetic silent source when desktop access is blocked)",
     );
@@ -339,7 +351,7 @@ async fn run(
         "Live segmented capture",
     );
     let replay = clips_replay_save(app.clone(), app.state())?;
-    let duration = clips_duration(app.clone(), replay.clone())?;
+    let duration = clips_duration(app.clone(), replay.clone()).await?;
     check(
         results,
         "save instant replay",

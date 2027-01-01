@@ -27,6 +27,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
     $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $projectRoot 'target' }
     New-Item -ItemType Directory -Force (Join-Path $projectRoot 'release') | Out-Null
-    Copy-Item -LiteralPath (Join-Path $targetRoot 'release\slipi-control.exe') -Destination (Join-Path $projectRoot 'release\SLIPI_CONTROL.exe')
-    Write-Output 'Ready: release\SLIPI_CONTROL.exe'
+    Copy-Item -LiteralPath (Join-Path $targetRoot 'release\slipi-control.exe') -Destination (Join-Path $projectRoot 'release\SLIPI CONTROL.exe')
+    Write-Output 'Ready: release\SLIPI CONTROL.exe'
 } finally { Pop-Location }

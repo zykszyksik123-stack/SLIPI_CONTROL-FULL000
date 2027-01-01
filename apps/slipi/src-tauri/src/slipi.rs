@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Manager};
 
 use norbanner_shell::sysinfo::Sampler;
 
@@ -17,7 +17,9 @@ pub struct Snapshot {
 }
 
 #[tauri::command]
-pub fn system_snapshot(sampler: State<'_, Mutex<Sampler>>) -> Snapshot {
+pub async fn system_snapshot(app: AppHandle) -> Result<Snapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+    let sampler=app.state::<Mutex<Sampler>>();
     let mut sampler = sampler
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -31,4 +33,5 @@ pub fn system_snapshot(sampler: State<'_, Mutex<Sampler>>) -> Snapshot {
         disk_total: usage.disk_total,
         uptime_seconds: usage.uptime_seconds,
     }
+    }).await.map_err(|error|error.to_string())
 }

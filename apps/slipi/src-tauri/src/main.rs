@@ -6,6 +6,7 @@ mod hotkeys;
 mod slipi;
 mod verification;
 mod source_updates;
+mod installation;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
@@ -126,6 +127,7 @@ fn main() {
             if let Err(error)=features::migrate_legacy_data(app.handle().clone()) { eprintln!("SLIPI data import: {error}"); }
             verification::stage("data loaded");
             hotkeys::start(app.handle().clone());
+            if features::portable_root().is_none() {let handle=app.handle().clone();tauri::async_runtime::spawn(async move {let mut settings=features::fps_widget_settings();if settings.enabled {settings.editing=false;let _=features::fps_widget_settings_save(handle.clone(),settings).await;let _=features::fps_overlay_set(handle,true).await;}});}
             verification::start_if_requested(app.handle().clone());
             Ok(())
         })
@@ -153,6 +155,12 @@ fn main() {
             features::crosshair_overlay_set,
             features::crosshair_overlay_is_enabled,
             features::clips_list,
+            features::clips_recent,
+            features::clips_library,
+            features::clips_preview,
+            features::clips_capture_sources,
+            features::clips_capture_settings,
+            features::clips_capture_settings_save,
             features::clips_settings,
             features::clips_settings_save,
             features::clips_folder_set,
@@ -172,6 +180,13 @@ fn main() {
             features::fps_widget_stats,
             features::fps_widget_settings,
             features::fps_widget_settings_save,
+            features::fps_widget_edit_set,
+            features::fps_widget_position_save,
+            features::fps_widget_action,
+            features::fps_widget_focus_main,
+            features::clips_stop_async,
+            features::clips_replay_stop_async,
+            features::clips_replay_save_async,
             features::clips_stop,
             features::clips_is_recording,
             features::clips_open,
@@ -184,6 +199,11 @@ fn main() {
             discovery::games_discover,
             features::crosshair_active,
             hotkeys::hotkey_status,
+            hotkeys::hotkey_settings,
+            hotkeys::hotkey_settings_save,
+            hotkeys::hotkey_capture_set,
+            installation::installation_status,
+            installation::install_for_user,
             verification::frontend_error,
             source_updates::check_update,source_updates::install_update,source_updates::update_app_ready,
             pick_folder,pick_game_exe,open_system_settings

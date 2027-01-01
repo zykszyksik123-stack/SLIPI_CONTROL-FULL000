@@ -1,0 +1,76 @@
+// Tests the real bundled UI with deterministic IPC. Native/FFmpeg checks run separately.
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {fileURLToPath} from 'node:url';
+const {chromium}=createRequire(import.meta.url)(process.env.SLIPI_PLAYWRIGHT_MODULE||'playwright');
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../apps/slipi');
+const catalog=JSON.parse(fs.readFileSync(path.join(root,'src-tauri/crosshair-catalog.json'),'utf8')).map((row,i)=>({id:'builtin:'+i,name:row.name,category:row.category,builtIn:true,favorite:false,legacy:{spec:row.spec},kind:'cross',color:'#ffffff',size:16,thickness:2,gap:3,dot:false,pixels:[]}));
+const browser=await chromium.launch({channel:'msedge',headless:true,args:['--disable-gpu','--disable-gpu-sandbox','--in-process-gpu']});
+const errors=[],checks=[];const page=await browser.newPage({viewport:{width:1440,height:960}});
+try{
+ page.on('pageerror',e=>errors.push(e.message));page.on('console',e=>{if(e.type()==='error')errors.push(e.text());});
+ await page.route('https://slipi.test/**',async route=>{const name=path.resolve(root,'dist','.'+new URL(route.request().url()).pathname.replace(/\/$/,'/index.html'));if(!name.startsWith(path.join(root,'dist')+path.sep)){await route.abort();return;}await route.fulfill({path:name,contentType:name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':name.endsWith('.svg')?'image/svg+xml':'text/html'});});
+ await page.addInitScript(({catalog})=>{
+  const callbacks=new Map(),listeners=new Map();let id=0;
+  const state=window.__hubTest={catalog,saved:[],active:catalog.find(v=>v.name.includes('Simple-Ring'))||catalog[0],overlay:false,widget:false,record:false,replay:false,capturing:false,previewCalls:0,maxPreview:0,previewActive:0,opens:[],calls:[],
+   widgetSettings:{cpu:true,gpu:true,ram:true,ping:true,fps:true,size:12,alpha:180,position:0,scale:1,x:null,y:null,pinned:true,editing:false,theme:'violet',actions:true},
+   hotkeys:['record','replay','crosshair','widget','widgetEdit','main'].map((action,i)=>({action,shortcut:['Ctrl+Shift+F8','Ctrl+Shift+F9','Ctrl+Shift+F10','Ctrl+Shift+F11','Ctrl+Shift+F12','Ctrl+Shift+Home'][i],label:''})),
+   settings:{fps:30,bitrateMbps:8,replaySeconds:15,folder:'C:\\SLIPI QA clips'},audio:{systemEnabled:true,microphoneEnabled:false,systemDevice:'',microphoneDevice:''},capture:{sourceId:'screen:primary',minimizeOnRecord:true},
+   media:Array.from({length:1000},(_,i)=>({name:`Clip ${String(i).padStart(4,'0')}${i%4===0?'.png':'.mp4'}`,path:`C:\\SLIPI QA clips\\clip${i}${i%4===0?'.png':'.mp4'}`,mediaType:i%4===0?'photo':'video',bytes:1024*1024,modifiedUnix:1800000000-i}))};
+  const emit=(name,payload)=>{for(const [event,handler] of listeners.values())if(event===name)callbacks.get(handler)?.({event:name,id:1,payload});};
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
+  window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},convertFileSrc:p=>p,transformCallback(fn){callbacks.set(++id,fn);return id;},unregisterCallback(key){callbacks.delete(key);},invoke:async(command,args={})=>{
+   state.calls.push(command);
+   if(command==='plugin:event|listen'){listeners.set(++id,[args.event,args.handler]);return id;}if(command==='plugin:event|unlisten'){listeners.delete(args.eventId);return null;}
+   if(command==='system_snapshot')return {cpu:.23,cpu_available:true,memory_used:8*2**30,memory_total:16*2**30,disk_used:100*2**30,disk_total:500*2**30,uptime_seconds:123456};
+   if(command==='games_auto_tick')return {game:null,title:null};if(['games_list','games_history','games_running','hotkey_status'].includes(command))return [];
+   if(command==='clips_recent')return state.media.slice(0,args.limit||1);
+   if(command==='crosshairs_catalog')return state.catalog;if(command==='crosshairs_list')return state.saved;if(command==='crosshair_active')return state.active;
+   if(command==='crosshairs_save'){state.saved=[...state.saved.filter(v=>v.id!==args.design.id),args.design];return state.saved;}
+   if(command==='crosshairs_delete'){state.saved=state.saved.filter(v=>v.id!==args.id);return state.saved;}
+   if(command==='crosshair_overlay_is_enabled')return state.overlay;if(command==='crosshair_overlay_set'){state.overlay=args.enabled;if(args.design)state.active=args.design;return null;}
+   if(command==='hotkey_settings')return state.hotkeys;if(command==='hotkey_capture_set'){state.capturing=args.active;return null;}
+   if(command==='hotkey_settings_save'){const values=args.bindings.map(v=>v.shortcut).filter(Boolean);if(new Set(values).size!==values.length)throw Error('hotkey_conflict:record');state.hotkeys=args.bindings;return state.hotkeys;}
+   if(command==='fps_widget_settings')return state.widgetSettings;if(command==='fps_overlay_is_enabled')return state.widget;
+   if(command==='fps_overlay_set'){state.widget=args.enabled;emit('slipi-widget-visible',state.widget);return null;}
+   if(command==='fps_widget_settings_save'){state.widgetSettings=args.settings;emit('slipi-widget-settings',state.widgetSettings);return state.widgetSettings;}
+   if(command==='fps_widget_edit_set'){state.widgetSettings.editing=args.enabled;state.widget=true;emit('slipi-widget-settings',state.widgetSettings);return state.widgetSettings;}
+   if(command==='installation_status')return {installed:false,portableProfile:true,executable:'C:\\QA\\SLIPI CONTROL.exe'};
+   if(command==='clips_library'){const matched=state.media.filter(v=>v.name.toLowerCase().includes((args.query||'').toLowerCase()));return {items:matched.slice(0,args.limit||8),total:state.media.length,matched:matched.length};}
+   if(command==='clips_preview'){state.previewCalls++;state.maxPreview=Math.max(state.maxPreview,++state.previewActive);await new Promise(r=>setTimeout(r,20));state.previewActive--;return {thumbnail:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j8t0AAAAASUVORK5CYII=',duration:3.25};}
+   if(command==='clips_settings')return state.settings;if(command==='clips_audio_settings')return state.audio;if(command==='clips_capture_settings')return state.capture;
+   if(command==='clips_capture_sources')return [{id:'screen:primary',kind:'screen',title:'QA monitor',width:1920,height:1080},{id:'window:42',kind:'window',title:'QA Game',width:1280,height:720}];
+   if(command==='clips_settings_save'){state.settings=args.settings;return state.settings;}if(command==='clips_audio_settings_save'){state.audio=args.settings;return state.audio;}if(command==='clips_capture_settings_save'){state.capture=args.settings;return state.capture;}
+   if(command==='clips_ffmpeg_available')return true;if(command==='clips_is_recording')return state.record;if(command==='clips_replay_is_enabled')return state.replay;
+   if(command==='clips_start'){state.record=true;return 'C:\\QA\\test.mp4';}if(command==='clips_stop_async'){state.record=false;return null;}
+   if(command==='clips_replay_start'){state.replay=true;return null;}if(command==='clips_replay_stop_async'){state.replay=false;return null;}
+   if(command==='clips_open'){state.opens.push(args.path);return null;}if(command==='clips_audio_devices')return ['QA mic'];
+   return null;
+  }};
+ },{catalog});
+ await page.goto('https://slipi.test/');
+ assert.equal(await page.locator('nav button').count(),5);assert.equal(await page.locator('nav small').count(),0);await page.getByText('23%',{exact:true}).first().waitFor();checks.push('five sections, no navigation numbering, telemetry rendering');
+ const shots=process.env.SLIPI_QA_SCREENSHOTS;if(shots){fs.mkdirSync(shots,{recursive:true});await page.screenshot({path:path.join(shots,'home.png'),fullPage:true});}
+ await page.getByRole('navigation').getByRole('button',{name:'Игры',exact:true}).click();await page.getByRole('heading',{name:'Твоя библиотека 0',exact:true}).waitFor();checks.push('Games page');
+ await page.getByRole('navigation').getByRole('button',{name:'Прицелы',exact:true}).click();await page.locator('.sc-tile').first().waitFor();assert.ok(await page.locator('.sc-tile').count()>=125);
+ await page.getByRole('spinbutton',{name:'Масштаб',exact:true}).fill('150');await page.waitForTimeout(250);assert.equal(await page.evaluate(()=>window.__hubTest.active.legacy.Display.Scale),1.5);checks.push('catalog, selection and live display scale');
+ if(shots)await page.screenshot({path:path.join(shots,'catalog.png'),fullPage:true});
+ await page.getByRole('button',{name:'Редактировать',exact:true}).click();const editor=page.getByRole('dialog');await editor.waitFor();
+ const title=page.getByRole('textbox',{name:'Название прицела',exact:true});await title.fill('QA Animation');await title.press('End');await title.type(' 123');assert.equal(await title.inputValue(),'QA Animation 123');checks.push('editor input keeps focus while typing');
+ await page.getByRole('combobox',{name:'Новый слой',exact:true}).selectOption('Circle');await page.getByRole('spinbutton',{name:'Радиус',exact:true}).fill('18');assert.ok(await editor.locator('svg path[d*="18"]').count()>0);if(shots)await page.screenshot({path:path.join(shots,'editor.png')});
+ await page.getByRole('button',{name:'Анимация',exact:true}).click();await page.getByRole('button',{name:'Анимировать параметр',exact:true}).click();await page.getByRole('spinbutton',{name:'Длительность',exact:true}).fill('600');await page.getByLabel('Триггер',{exact:true}).selectOption('auto');await page.getByLabel('Значение',{exact:true}).fill('#00ff00');await page.getByRole('button',{name:'Закрыть',exact:true}).last().click();await page.getByRole('button',{name:'Воспроизвести',exact:true}).click();await page.waitForTimeout(200);assert.ok(Number(await page.getByRole('spinbutton',{name:'Время',exact:true}).first().inputValue())>0);checks.push('keyframes, duration, color and actual animation playback');
+ await page.keyboard.press('Control+s');await page.waitForTimeout(250);assert.equal(await page.evaluate(()=>window.__hubTest.saved.at(-1).legacy.Animation.Duration),600);if(shots)await page.screenshot({path:path.join(shots,'animation.png')});
+ await editor.getByRole('button',{name:'Назад к библиотеке',exact:true}).click();await page.getByRole('button',{name:'Редактировать',exact:true}).click();assert.equal(await title.inputValue(),'QA Animation 123');await page.getByRole('button',{name:'Анимация',exact:true}).click();assert.equal(await page.getByRole('spinbutton',{name:'Длительность',exact:true}).inputValue(),'600');await editor.getByRole('button',{name:'Назад к библиотеке',exact:true}).click();checks.push('saved crosshair reopens with animation');
+ await page.getByRole('navigation').getByRole('button',{name:'Настройки',exact:true}).click();await page.locator('.slipi-hotkeys .slipi-setting-line').first().waitFor();
+ const first=page.locator('.slipi-hotkeys .slipi-setting-line').first();await first.locator('.slipi-binding button').first().click();await page.keyboard.press(']');await page.waitForTimeout(50);assert.equal(await page.evaluate(()=>window.__hubTest.hotkeys[0].shortcut),'BracketRight');assert.equal(await page.evaluate(()=>window.__hubTest.capturing),false);
+ await first.locator('.slipi-binding button').first().click();await page.keyboard.press('F9');await page.waitForTimeout(50);assert.equal(await page.evaluate(()=>window.__hubTest.hotkeys[0].shortcut),'F9');
+ await first.locator('.slipi-binding button').first().click();await page.keyboard.press('Control+Alt+k');await page.waitForTimeout(50);assert.equal(await page.evaluate(()=>window.__hubTest.hotkeys[0].shortcut),'Ctrl+Alt+KeyK');
+ await first.locator('.slipi-binding button').first().click();await page.keyboard.press('Escape');await page.waitForTimeout(50);assert.equal(await page.evaluate(()=>window.__hubTest.capturing),false);await first.getByRole('button',{name:'Удалить назначение'}).click();assert.equal(await page.evaluate(()=>window.__hubTest.hotkeys[0].shortcut),'');await first.getByTitle('По умолчанию').click();checks.push('capture ], F9, modifiers; cancel, clear, restore');
+ const widget=page.locator('.slipi-widget-settings');for(let i=0;i<4;i++){await widget.getByRole('button',{name:'Включить',exact:true}).click();await widget.getByRole('button',{name:'Выключить',exact:true}).click();}await widget.getByRole('button',{name:'Редактировать положение',exact:true}).click();await widget.getByRole('button',{name:'Завершить редактирование',exact:true}).click();checks.push('widget UI repeated toggle/edit flow');
+ if(shots)await page.screenshot({path:path.join(shots,'settings.png'),fullPage:true});
+ await page.getByRole('navigation').getByRole('button',{name:'Клипы',exact:true}).click();await page.locator('.clips-media-card').last().waitFor();assert.equal(await page.locator('.clips-media-card').count(),8);assert.equal(await page.locator('video').count(),0);await page.getByRole('combobox',{name:'Показывать',exact:true}).selectOption('4');await page.waitForTimeout(300);assert.equal(await page.locator('.clips-media-card').count(),4);await page.locator('.clips-media-card').first().getByRole('button',{name:/Открыть фото/}).click();assert.equal(await page.evaluate(()=>window.__hubTest.opens.length),1);checks.push('1000-file library, 8/4 visible, no eager video players, open photo');
+ await page.getByRole('combobox',{name:'Источник захвата',exact:true}).selectOption('window:42');await page.getByRole('button',{name:'Начать запись',exact:true}).click();await page.getByRole('button',{name:'Остановить и сохранить',exact:true}).waitFor();assert.equal(await page.evaluate(()=>window.__hubTest.capture.sourceId),'window:42');await page.getByRole('button',{name:'Остановить и сохранить',exact:true}).click();await page.getByRole('button',{name:'Начать запись',exact:true}).waitFor();checks.push('chosen source saved, start/stop UI lifecycle');
+ if(shots)await page.screenshot({path:path.join(shots,'clips.png'),fullPage:true});
+ await page.setViewportSize({width:800,height:600});for(const name of ['Главная','Игры','Прицелы','Клипы','Настройки']){await page.getByRole('navigation').getByRole('button',{name,exact:true}).click();assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,name+' horizontal overflow');}
+ await page.getByRole('button',{name:'Язык интерфейса',exact:true}).click();await page.getByRole('navigation').getByRole('button',{name:'Crosshair',exact:true}).click();await page.getByRole('heading',{name:'Crosshair library',exact:true}).waitFor();checks.push('800×600 all five sections, English localization');
+ assert.deepEqual(errors,[]);checks.push('no page or console errors');console.log(JSON.stringify({passed:true,checks,previewCalls:await page.evaluate(()=>window.__hubTest.previewCalls),maxPreview:await page.evaluate(()=>window.__hubTest.maxPreview)},null,2));
+}catch(error){console.error(JSON.stringify({errors,body:await page.locator('body').innerText(),calls:await page.evaluate(()=>window.__hubTest?.calls)},null,2));throw error;}finally{await browser.close();}
+

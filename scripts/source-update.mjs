@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 export const MANIFEST = 'source-manifest.json';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const EXCLUDE = new Set(['.git', 'node_modules', 'target', 'dist', 'gen', '.tauri', '.slipi-updates', 'release', '.cargo']);
+const EXCLUDE = new Set(['.git', 'node_modules', 'target', 'dist', 'gen', '.tauri', '.slipi-updates', '.slipi-binary-updates', 'release', '.cargo']);
 export const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 const writeJson = (file, data) => fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n');

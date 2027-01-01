@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     ffi::OsStr,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -21,6 +21,9 @@ use std::{
 };
 
 static DATA_WRITE_LOCK: Mutex<()> = Mutex::new(());
+// Recording and replay share the screen/audio devices. Serialize their lifecycle
+// even when a hotkey and the studio issue commands at the same time.
+static CAPTURE_OPERATION: Mutex<()> = Mutex::new(());
 
 fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
@@ -60,8 +63,13 @@ impl Drop for ComMta {
 }
 
 fn capture_error(path: &Path) -> String {
-    fs::read_to_string(path)
-        .unwrap_or_default()
+    let mut bytes = Vec::new();
+    if let Ok(mut file) = fs::File::open(path) {
+        let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(length.saturating_sub(64 * 1024)));
+        let _ = file.take(64 * 1024).read_to_end(&mut bytes);
+    }
+    String::from_utf8_lossy(&bytes)
         .lines()
         .rev()
         .take(20)
@@ -72,38 +80,82 @@ fn capture_error(path: &Path) -> String {
         .join("\n")
 }
 
+fn wait_media_process(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill(); let _ = child.wait();
+                return Err("MEDIA_PROCESS_TIMEOUT".into());
+            }
+            Err(error) => {
+                let _ = child.kill(); let _ = child.wait();
+                return Err(error.to_string());
+            }
+        }
+    }
+}
+
+fn run_media_command(mut command: Command, log: &Path, timeout: Duration) -> Result<(std::process::ExitStatus, String), String> {
+    let stderr = fs::File::create(log).map_err(|error| error.to_string())?;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(stderr)).spawn().map_err(|error| error.to_string())?;
+    let status = wait_media_process(&mut child, timeout)?;
+    let mut bytes = Vec::new();
+    fs::File::open(log).map_err(|error| error.to_string())?.take(256 * 1024).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 struct CaptureSession {
     child: Child,
     error_log: PathBuf,
     loopback_stop: Option<Arc<AtomicBool>>,
     loopback_thread: Option<JoinHandle<Result<(), String>>>,
+    progress_thread: Option<JoinHandle<()>>,
+    restore_main: Option<AppHandle>,
+    finalize_path: Option<(PathBuf, PathBuf)>,
+    stopped: bool,
 }
 
 impl CaptureSession {
     fn stop(&mut self) -> Result<(), String> {
+        if self.stopped { return Ok(()); }
+        self.stopped = true;
+        // Without loopback stdin carries FFmpeg's quit command; with loopback EOF ends the audio stream.
+        if let Some(mut stdin) = self.child.stdin.take() { let _ = stdin.write_all(b"q\n"); }
         if let Some(stop) = self.loopback_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        let worker_error = self
-            .loopback_thread
-            .take()
-            .and_then(|worker| worker.join().ok())
-            .and_then(Result::err);
-        if let Some(mut stdin) = self.child.stdin.take() {
-            let _ = stdin.write_all(b"q\n");
-        }
-        let status = self.child.wait().map_err(|e| e.to_string())?;
-        if let Some(error) = worker_error {
-            return Err(format!("WASAPI loopback capture stopped: {error}"));
-        }
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "FFmpeg stopped with {status}: {}",
-                capture_error(&self.error_log)
-            ))
-        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {},
+                Err(error) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break Err(error.to_string());
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill(); let _ = self.child.wait();
+                break Err("RECORDER_FINALIZE_TIMEOUT".to_string());
+            }
+            thread::sleep(Duration::from_millis(30));
+        };
+        let worker_error = self.loopback_thread.take().and_then(|worker| worker.join().ok()).and_then(Result::err);
+        if let Some(worker) = self.progress_thread.take() { let _ = worker.join(); }
+        let result = (|| {
+            let status = status?;
+            if status.success() && let Some((pending, destination)) = self.finalize_path.take() {
+                fs::rename(pending, destination).map_err(|error| format!("Could not finalize recording: {error}"))?;
+            }
+            if let Some(error) = worker_error { return Err(format!("WASAPI loopback capture stopped: {error}")); }
+            if status.success() { Ok(()) } else { Err(format!("FFmpeg stopped with {status}: {}", capture_error(&self.error_log))) }
+        })();
+        if let Some(app) = self.restore_main.take() { restore_recording_window(&app); let _ = app.emit("slipi-clips-changed", ()); }
+        result
     }
 }
 
@@ -157,7 +209,7 @@ pub struct FpsRuntime {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct FpsWidgetSettings {
     pub cpu: bool,
     pub gpu: bool,
@@ -166,6 +218,19 @@ pub struct FpsWidgetSettings {
     pub size: u32,
     pub alpha: u32,
     pub position: u32,
+    pub fps: bool,
+    pub scale: f64,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub pinned: bool,
+    pub editing: bool,
+    pub theme: String,
+    pub actions: bool,
+    pub enabled: bool,
+}
+
+impl Default for FpsWidgetSettings {
+    fn default()->Self { Self{cpu:true,gpu:true,ram:true,ping:true,fps:true,size:12,alpha:180,position:0,scale:1.0,x:None,y:None,pinned:true,editing:false,theme:"violet".into(),actions:true,enabled:false} }
 }
 
 impl Drop for FpsRuntime {
@@ -279,6 +344,29 @@ pub struct ClipItem {
     pub path: String,
     pub bytes: u64,
     pub modified_unix: u64,
+    pub media_type: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipLibrary { pub items: Vec<ClipItem>, pub total: usize, pub matched: usize }
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipPreview { pub thumbnail: Option<String>, pub duration: Option<f64> }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClipCaptureSettings { pub source_id: String, pub minimize_on_record: bool }
+impl Default for ClipCaptureSettings {
+    fn default() -> Self { Self { source_id: "screen:primary".into(), minimize_on_record: true } }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipCaptureSource {
+    pub id: String, pub title: String, pub kind: String,
+    pub x: i32, pub y: i32, pub width: i32, pub height: i32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -564,7 +652,7 @@ pub async fn games_auto_tick(
     runtime: State<'_, GameRuntime>,
     replay_state: State<'_, ReplayState>,
     recorder_state: State<'_, RecorderState>,
-    fps_state: State<'_, FpsRuntime>,
+    _fps_state: State<'_, FpsRuntime>,
 ) -> Result<ActiveGameView, String> {
     if crate::source_updates::in_progress(&app) { return Err("Update in progress".into()); }
     let profiles = games_list(app.clone())?;
@@ -610,7 +698,7 @@ pub async fn games_auto_tick(
             crosshair_overlay_set(app.clone(), false, None).await?;
         }
         if active.owns_widget {
-            let _ = fps_overlay_set(app.clone(), fps_state.clone(), false);
+            let _ = fps_overlay_set(app.clone(), false).await;
         }
         if active.owns_replay {
             let _ = clips_replay_stop(replay_state.clone());
@@ -628,8 +716,8 @@ pub async fn games_auto_tick(
         if owns_overlay {
             crosshair_overlay_set(app.clone(), true, None).await?;
         }
-        let owns_widget = if profile.widget && app.get_webview_window("fps-overlay").is_none() {
-            fps_overlay_set(app.clone(), fps_state.clone(), true).is_ok()
+        let owns_widget = if profile.widget && !fps_overlay_is_enabled(app.clone()) {
+            fps_overlay_set(app.clone(), true).await.is_ok()
         } else {
             false
         };
@@ -996,6 +1084,8 @@ pub async fn crosshair_overlay_set(
     enabled: bool,
     design: Option<CrosshairDesign>,
 ) -> Result<(), String> {
+    let animation_design=design.clone().or_else(||crosshair_active(app.clone()).ok().flatten());
+    crate::hotkeys::animation_state(enabled,animation_design.as_ref());
     if let Some(design) = design {
         write_json(&data_dir(&app)?.join("active-crosshair.json"), &design)?;
         app.emit("crosshair-design-changed", design)
@@ -1017,45 +1107,21 @@ pub async fn crosshair_overlay_set(
         return Ok(());
     }
 
-    // Windows WebView2 windows must be created on the UI thread. Commands can
-    // run on Tauri's async worker pool, which otherwise produces 0x8007139F.
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let app_for_ui = app.clone();
-    app.run_on_main_thread(move || {
-        let result = if let Some(window) = app_for_ui.get_webview_window("crosshair-overlay") {
-            window.show().map_err(|error| error.to_string())
-        } else {
-            WebviewWindowBuilder::new(
-                &app_for_ui,
-                "crosshair-overlay",
-                WebviewUrl::App("index.html?overlay=1".into()),
-            )
-            .data_directory(webview_data_dir(&app_for_ui))
-            .additional_browser_args(BROWSER_ARGS)
-            .title("SLIPI CONTROL Crosshair")
-            .decorations(false)
-            .transparent(true)
-            .shadow(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .focused(false)
-            .resizable(false)
-            .fullscreen(true)
-            .visible(true)
-            .build()
-            .map_err(|error| error.to_string())
-            .and_then(|window| {
-                window
-                    .set_ignore_cursor_events(true)
-                    .map_err(|error| error.to_string())
-            })
-        };
-        let _ = sender.send(result);
-    })
-    .map_err(|error| error.to_string())?;
-    receiver
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .map_err(|error| format!("Crosshair overlay window did not finish starting: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        static WINDOW_LOCK: Mutex<()> = Mutex::new(());
+        let _guard=WINDOW_LOCK.lock().map_err(|_|"Crosshair window state unavailable")?;
+        if let Some(window)=app.get_webview_window("crosshair-overlay") {
+            return window.show().map_err(|e|e.to_string());
+        }
+        // WebView2 creation needs the UI message pump. Calling build from a worker
+        // lets Tauri dispatch it without blocking a synchronous IPC callback.
+        let window=WebviewWindowBuilder::new(&app,"crosshair-overlay",WebviewUrl::App("index.html?overlay=1".into()))
+            .data_directory(webview_data_dir(&app)).additional_browser_args(BROWSER_ARGS)
+            .title("SLIPI CONTROL Crosshair").decorations(false).transparent(true).shadow(false)
+            .always_on_top(true).skip_taskbar(true).focused(false).resizable(false).fullscreen(true).visible(true)
+            .build().map_err(|e|e.to_string())?;
+        window.set_ignore_cursor_events(true).map_err(|e|e.to_string())
+    }).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
@@ -1167,8 +1233,8 @@ pub fn clips_folder_set(_app: AppHandle, path: String) -> Result<String, String>
 }
 
 fn dshow_audio_devices(app: &AppHandle) -> Result<Vec<String>, String> {
-    let output = hidden_command(ffmpeg_path(app)?)
-        .args([
+    let mut command = hidden_command(ffmpeg_path(app)?);
+    command.args([
             "-hide_banner",
             "-list_devices",
             "true",
@@ -1176,10 +1242,10 @@ fn dshow_audio_devices(app: &AppHandle) -> Result<Vec<String>, String> {
             "dshow",
             "-i",
             "dummy",
-        ])
-        .output()
-        .map_err(|e| format!("Could not list audio devices: {e}"))?;
-    let text = String::from_utf8_lossy(&output.stderr);
+        ]);
+    let log = data_dir(app)?.join("audio-devices.log");
+    // DirectShow deliberately exits with an error after printing the devices.
+    let (_, text) = run_media_command(command, &log, Duration::from_secs(8))?;
     let mut devices = Vec::new();
     for line in text
         .lines()
@@ -1203,8 +1269,8 @@ fn dshow_audio_devices(app: &AppHandle) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub fn clips_audio_devices(app: AppHandle) -> Result<Vec<String>, String> {
-    dshow_audio_devices(&app)
+pub async fn clips_audio_devices(app: AppHandle) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || dshow_audio_devices(&app)).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1250,19 +1316,18 @@ pub fn clips_audio_settings_save(settings: ClipAudioSettings) -> Result<ClipAudi
     Ok(settings)
 }
 
-fn selected_audio_inputs(app: &AppHandle) -> Vec<String> {
+fn selected_audio_inputs(app: &AppHandle) -> Result<Vec<String>, String> {
     let settings = clips_audio_settings();
-    let devices = dshow_audio_devices(app).unwrap_or_default();
+    if !settings.microphone_enabled { return Ok(Vec::new()); }
+    let devices = dshow_audio_devices(app)?;
     let find = |saved: &str, terms: &[&str]| -> Option<String> {
-        if !saved.trim().is_empty()
-            && let Some(found) = devices.iter().find(|name| {
+        if !saved.trim().is_empty() {
+            return devices.iter().find(|name| {
                 name.eq_ignore_ascii_case(saved)
                     || name
                         .to_ascii_lowercase()
                         .contains(&saved.to_ascii_lowercase())
-            })
-        {
-            return Some(found.clone());
+            }).cloned();
         }
         devices
             .iter()
@@ -1272,6 +1337,7 @@ fn selected_audio_inputs(app: &AppHandle) -> Vec<String> {
                     .any(|term| name.to_ascii_lowercase().contains(term))
             })
             .cloned()
+            .or_else(|| if saved.trim().is_empty() { devices.first().cloned() } else { None })
     };
     let mut selected = Vec::new();
     if settings.microphone_enabled
@@ -1283,11 +1349,85 @@ fn selected_audio_inputs(app: &AppHandle) -> Vec<String> {
     {
         selected.push(device);
     }
-    selected
+    if selected.is_empty() { return Err("MICROPHONE_UNAVAILABLE".into()); }
+    Ok(selected)
 }
 
 fn system_loopback_enabled() -> bool {
     clips_audio_settings().system_enabled
+}
+
+#[tauri::command]
+pub fn clips_capture_settings(app: AppHandle) -> Result<ClipCaptureSettings, String> {
+    let file = data_dir(&app)?.join("capture-source.json");
+    if file.is_file() { read_json(&file) } else { Ok(ClipCaptureSettings::default()) }
+}
+
+#[tauri::command]
+pub fn clips_capture_settings_save(app: AppHandle, settings: ClipCaptureSettings) -> Result<ClipCaptureSettings, String> {
+    if !clips_capture_sources(app.clone())?.iter().any(|source| source.id == settings.source_id) {
+        return Err("CAPTURE_SOURCE_UNAVAILABLE".into());
+    }
+    write_json(&data_dir(&app)?.join("capture-source.json"), &settings)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn clips_capture_sources(app: AppHandle) -> Result<Vec<ClipCaptureSource>, String> {
+    use windows::{core::BOOL, Win32::{Foundation::{HWND, LPARAM}, UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible}}};
+    let primary = app.primary_monitor().map_err(|error| error.to_string())?;
+    let monitors = app.available_monitors().map_err(|error| error.to_string())?;
+    let mut sources = Vec::new();
+    for (index, monitor) in monitors.iter().enumerate() {
+        let position = monitor.position(); let size = monitor.size();
+        let is_primary = primary.as_ref().is_some_and(|item| item.position() == position);
+        sources.push(ClipCaptureSource {
+            id: if is_primary { "screen:primary".into() } else { format!("screen:{},{}", position.x, position.y) },
+            title: monitor.name().cloned().unwrap_or_else(|| format!("Display {}", index + 1)),
+            kind: "screen".into(), x: position.x, y: position.y, width: size.width as i32, height: size.height as i32,
+        });
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, parameter: LPARAM) -> BOOL {
+        // EnumWindows invokes this synchronously while the vector remains alive.
+        let sources = unsafe { &mut *(parameter.0 as *mut Vec<ClipCaptureSource>) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() { return BOOL(1); }
+        let mut process = 0; unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)); }
+        if process == std::process::id() { return BOOL(1); }
+        let mut title = [0u16; 512]; let length = unsafe { GetWindowTextW(hwnd, &mut title) };
+        let mut rectangle = Default::default();
+        if length <= 0 || unsafe { GetWindowRect(hwnd, &mut rectangle) }.is_err() { return BOOL(1); }
+        let width = rectangle.right - rectangle.left; let height = rectangle.bottom - rectangle.top;
+        if width < 64 || height < 64 { return BOOL(1); }
+        let title = String::from_utf16_lossy(&title[..length as usize]);
+        // Also exclude another running installation's control window.
+        if title.trim().to_ascii_uppercase().starts_with("SLIPI CONTROL") { return BOOL(1); }
+        sources.push(ClipCaptureSource { id: format!("window:{:x}", hwnd.0 as usize), title, kind: "window".into(), x: rectangle.left, y: rectangle.top, width, height });
+        BOOL(1)
+    }
+    unsafe { EnumWindows(Some(visit), LPARAM(&mut sources as *mut _ as isize)) }.map_err(|error| error.to_string())?;
+    Ok(sources)
+}
+
+fn selected_capture_source(app: &AppHandle) -> Result<ClipCaptureSource, String> {
+    let id = clips_capture_settings(app.clone())?.source_id;
+    clips_capture_sources(app.clone())?.into_iter().find(|source| source.id == id).ok_or_else(|| "CAPTURE_SOURCE_UNAVAILABLE".into())
+}
+
+fn minimize_recording_window(app: &AppHandle, source: &ClipCaptureSource) -> Result<bool, String> {
+    if source.kind != "screen" || !clips_capture_settings(app.clone())?.minimize_on_record { return Ok(false); }
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true) {
+            window.minimize().map_err(|error| error.to_string())?;
+            // Let DWM present the game/desktop before gdigrab opens its source.
+            thread::sleep(Duration::from_millis(180));
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn restore_recording_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") { let _ = window.unminimize(); let _ = window.show(); }
 }
 
 fn ffmpeg_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -1458,34 +1598,49 @@ pub async fn clips_ensure_ffmpeg(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 pub fn clips_list(app: AppHandle) -> Result<Vec<ClipItem>, String> {
-    let folder = clip_dir(&app)?;
-    let mut items = Vec::new();
-    for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        if !path.is_file()
-            || !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-        {
-            continue;
-        }
-        let meta = entry.metadata().map_err(|e| e.to_string())?;
-        let modified_unix = meta
-            .modified()
-            .unwrap_or(UNIX_EPOCH)
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        items.push(ClipItem {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            path: path.to_string_lossy().into_owned(),
-            bytes: meta.len(),
-            modified_unix,
-        });
+    Ok(read_clip_library(&clip_dir(&app)?, 8, "", "newest")?.items)
+}
+
+fn media_type(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() { "mp4" | "mkv" | "webm" | "mov" => Some("video"), "png" | "jpg" | "jpeg" | "webp" | "bmp" => Some("photo"), _ => None }
+}
+
+fn read_clip_library(folder: &Path, limit: usize, query: &str, sort: &str) -> Result<ClipLibrary, String> {
+    let mut result = ClipLibrary { items: Vec::with_capacity(limit), total: 0, matched: 0 };
+    let query = query.to_lowercase();
+    for entry in fs::read_dir(folder).map_err(|error| error.to_string())? {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
+        let path = entry.path(); let Some(kind) = media_type(&path) else { continue };
+        let Ok(metadata) = entry.metadata() else { continue };
+        if metadata.len() == 0 { continue; }
+        result.total += 1;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_lowercase().contains(&query) { continue; }
+        result.matched += 1;
+        let item = ClipItem { name, path: path.to_string_lossy().into_owned(), bytes: metadata.len(), modified_unix: metadata.modified().unwrap_or(UNIX_EPOCH).duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(), media_type: kind.into() };
+        // Keep only the requested page in memory, even in a folder with thousands of recordings.
+        let index = result.items.iter().position(|old| match sort {
+            "name" => (item.name.to_lowercase(), &item.path) < (old.name.to_lowercase(), &old.path),
+            "size" => (item.bytes, item.modified_unix, &item.path) > (old.bytes, old.modified_unix, &old.path),
+            _ => (item.modified_unix, &item.path) > (old.modified_unix, &old.path),
+        }).unwrap_or(result.items.len());
+        if index < limit { result.items.insert(index, item); result.items.truncate(limit); }
     }
-    items.sort_by_key(|item| std::cmp::Reverse(item.modified_unix));
-    Ok(items)
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn clips_library(app: AppHandle, limit: Option<u32>, query: Option<String>, sort: Option<String>) -> Result<ClipLibrary, String> {
+    let limit = if limit == Some(4) { 4 } else { 8 };
+    tauri::async_runtime::spawn_blocking(move || read_clip_library(&clip_dir(&app)?, limit, query.as_deref().unwrap_or(""), sort.as_deref().unwrap_or("newest"))).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn clips_recent(app: AppHandle, limit: Option<u32>) -> Result<Vec<ClipItem>, String> {
+    let limit = limit.unwrap_or(1).clamp(1, 8) as usize;
+    tauri::async_runtime::spawn_blocking(move || Ok(read_clip_library(&clip_dir(&app)?, limit, "", "newest")?.items)).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1496,6 +1651,13 @@ pub async fn clips_start(
     fps: Option<u32>,
     bitrate_mbps: Option<u32>,
 ) -> Result<String, String> {
+    let _ = (&state, &replay);
+    tauri::async_runtime::spawn_blocking(move || clips_start_inner(&app, fps, bitrate_mbps)).await.map_err(|error| error.to_string())?
+}
+
+fn clips_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Option<u32>) -> Result<String, String> {
+    let _operation = CAPTURE_OPERATION.lock().map_err(|_| "Recorder state unavailable")?;
+    let state = app.state::<RecorderState>(); let replay = app.state::<ReplayState>();
     let ffmpeg = ffmpeg_path(&app)?;
     {
         let mut active_replay = replay.0.lock().map_err(|_| "Replay state unavailable")?;
@@ -1523,7 +1685,9 @@ pub async fn clips_start(
     let file = folder.join(format!("SLIPI_{}.mp4", chrono_stamp()));
     let rate = fps.unwrap_or(60).clamp(24, 120).to_string();
     let bitrate = format!("{}M", bitrate_mbps.unwrap_or(12).clamp(4, 40));
-    let audio_inputs = selected_audio_inputs(&app);
+    let audio_inputs = selected_audio_inputs(&app)?;
+    let source = selected_capture_source(app)?;
+    let minimized = minimize_recording_window(app, &source)?;
     let capture = spawn_capture(
         ffmpeg,
         &audio_inputs,
@@ -1534,9 +1698,13 @@ pub async fn clips_start(
         false,
         None,
         None,
+        Some(&source),
     )
-    .map_err(|e| format!("Could not start recording: {e}"))?;
+    .map_err(|e| { if minimized { restore_recording_window(app); } format!("Could not start recording: {e}") })?;
+    let mut capture = capture;
+    if minimized { capture.restore_main = Some(app.clone()); }
     *active = Some(capture);
+    let _ = app.emit("slipi-clips-changed", ());
     Ok(file.to_string_lossy().into_owned())
 }
 
@@ -1606,7 +1774,8 @@ fn start_replay_child(
     let start_number =
         replay_next_segment_number(directory, slots.parse().unwrap_or(8)).to_string();
     let file = directory.join("segment-%03d.mp4");
-    let audio_inputs = selected_audio_inputs(app);
+    let audio_inputs = selected_audio_inputs(app)?;
+    let source = selected_capture_source(app)?;
     spawn_capture(
         ffmpeg,
         &audio_inputs,
@@ -1617,6 +1786,7 @@ fn start_replay_child(
         true,
         Some(&slots),
         Some(&start_number),
+        Some(&source),
     )
 }
 
@@ -1631,55 +1801,83 @@ fn spawn_capture(
     segmented: bool,
     segment_slots: Option<&str>,
     segment_start: Option<&str>,
+    source: Option<&ClipCaptureSource>,
 ) -> Result<CaptureSession, String> {
     let error_log = output.with_extension("ffmpeg.log");
+    // Keep an MP4 that is still being muxed out of the visible library. The
+    // original frames become visible atomically after FFmpeg closes the file.
+    let pending = (!segmented).then(|| output.with_extension("mp4.recording"));
     let stderr = fs::File::create(&error_log)
         .map_err(|error| format!("Cannot create recorder log: {error}"))?;
-    let mut child = capture_command(
+    let mut child = capture_command_source(
         ffmpeg,
         audio_inputs,
         loopback,
         fps,
         bitrate,
-        output,
+        pending.as_deref().unwrap_or(output),
         segmented,
         segment_slots,
         segment_start,
+        source,
     )
     .stdin(Stdio::piped())
-    .stdout(Stdio::null())
+    .stdout(Stdio::piped())
     .stderr(Stdio::from(stderr))
     .spawn()
     .map_err(|e| e.to_string())?;
+    let (first_sender, first_receiver) = std::sync::mpsc::sync_channel(1);
+    let progress = match child.stdout.take() {
+        Some(progress) => progress,
+        None => { let _ = child.kill(); let _ = child.wait(); return Err("RECORDER_PROGRESS_UNAVAILABLE".into()); }
+    };
+    let progress_thread = thread::spawn(move || {
+        let mut sender = Some(first_sender);
+        for line in BufReader::new(progress).lines().map_while(Result::ok) {
+            if line.strip_prefix("frame=").and_then(|value| value.trim().parse::<u64>().ok()).is_some_and(|frames| frames > 0) {
+                if let Some(sender) = sender.take() { let _ = sender.send(()); }
+            }
+        }
+    });
     let (loopback_stop, loopback_thread) = if loopback {
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or("FFmpeg stdin was unavailable for system audio")?;
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill(); let _ = child.wait(); let _ = progress_thread.join();
+                return Err("FFmpeg stdin was unavailable for system audio".into());
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
+        let worker = match thread::Builder::new()
             .name("slipi-wasapi-loopback".into())
-            .spawn(move || wasapi_loopback(thread_stop, stdin, ready_sender))
-            .map_err(|e| {
-                let _ = child.kill();
-                format!("Could not start WASAPI loopback capture: {e}")
-            })?;
+            .spawn(move || wasapi_loopback(thread_stop, stdin, ready_sender)) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    let _ = child.kill(); let _ = child.wait(); let _ = progress_thread.join();
+                    if let Some(path) = &pending { let _ = fs::remove_file(path); }
+                    return Err(format!("Could not start WASAPI loopback capture: {error}"));
+                }
+            };
         match ready_receiver.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 stop.store(true, Ordering::Relaxed);
-                let _ = worker.join();
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = worker.join();
+                let _ = progress_thread.join();
+                if let Some(path) = &pending { let _ = fs::remove_file(path); }
                 return Err(error);
             }
             Err(error) => {
                 stop.store(true, Ordering::Relaxed);
-                let _ = worker.join();
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = worker.join();
+                let _ = progress_thread.join();
+                if let Some(path) = &pending { let _ = fs::remove_file(path); }
                 return Err(format!("WASAPI did not start: {error}"));
             }
         }
@@ -1687,16 +1885,30 @@ fn spawn_capture(
     } else {
         (None, None)
     };
-    thread::sleep(Duration::from_millis(350));
-    if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+    let startup = Instant::now() + Duration::from_secs(12);
+    loop {
+        if first_receiver.recv_timeout(Duration::from_millis(50)).is_ok() { break; }
+        let status = match child.try_wait() {
+            Ok(status) => status,
+            Err(error) => {
+                if let Some(stop) = &loopback_stop { stop.store(true, Ordering::Relaxed); }
+                let _ = child.kill(); let _ = child.wait();
+                if let Some(worker) = loopback_thread { let _ = worker.join(); }
+                let _ = progress_thread.join();
+                if let Some(path) = &pending { let _ = fs::remove_file(path); }
+                return Err(error.to_string());
+            }
+        };
+        if status.is_none() && Instant::now() < startup { continue; }
         if let Some(stop) = &loopback_stop {
             stop.store(true, Ordering::Relaxed);
         }
-        if let Some(worker) = loopback_thread {
-            let _ = worker.join();
-        }
+        let _ = child.kill(); let _ = child.wait();
+        if let Some(worker) = loopback_thread { let _ = worker.join(); }
+        let _ = progress_thread.join();
+        if let Some(path) = &pending { let _ = fs::remove_file(path); }
         return Err(format!(
-            "Screen capture did not start ({status}): {}",
+            "Screen capture did not produce its first frame ({status:?}): {}",
             capture_error(&error_log)
         ));
     }
@@ -1705,6 +1917,10 @@ fn spawn_capture(
         child,
         loopback_stop,
         loopback_thread,
+        progress_thread: Some(progress_thread),
+        restore_main: None,
+        finalize_path: pending.map(|path| (path, output.to_path_buf())),
+        stopped: false,
     })
 }
 
@@ -1774,6 +1990,7 @@ fn wasapi_loopback_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn capture_command(
     ffmpeg: PathBuf,
     audio_inputs: &[String],
@@ -1785,36 +2002,42 @@ fn capture_command(
     segment_slots: Option<&str>,
     segment_start: Option<&str>,
 ) -> Command {
+    capture_command_source(ffmpeg, audio_inputs, loopback, fps, bitrate, output, segmented, segment_slots, segment_start, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_command_source(
+    ffmpeg: PathBuf, audio_inputs: &[String], loopback: bool, fps: &str, bitrate: &str,
+    output: &Path, segmented: bool, segment_slots: Option<&str>, segment_start: Option<&str>, source: Option<&ClipCaptureSource>,
+) -> Command {
     let mut command = hidden_command(ffmpeg);
-    command.args(["-y"]);
+    command.args(["-y", "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-stats_period", "0.1"]);
+    // Open video before probing microphone/loopback. Previously audio initialization
+    // could consume seconds before gdigrab started, making the beginning disappear.
+    append_capture_video_input(&mut command, fps, source);
     let mut audio_count = 0usize;
     if loopback {
-        command.args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]);
+        command.args(["-thread_queue_size", "512", "-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]);
         audio_count += 1;
     }
     for device in audio_inputs {
         command
-            .args(["-f", "dshow", "-i"])
+            .args(["-thread_queue_size", "512", "-f", "dshow", "-i"])
             .arg(format!("audio={device}"));
         audio_count += 1;
     }
-    command
-        .args(["-f", "gdigrab", "-framerate"])
-        .arg(fps)
-        .args(["-i", "desktop"]);
-    let video_input = audio_count;
-    command.args(["-map"]).arg(format!("{video_input}:v:0"));
+    command.args(["-map", "0:v:0"]);
     if audio_count == 0 {
         command.arg("-an");
     } else if audio_count == 1 {
-        command.args(["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k"]);
+        command.args(["-map", "1:a:0", "-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-b:a", "160k"]);
     } else {
-        let inputs = (0..audio_count)
+        let inputs = (1..=audio_count)
             .map(|index| format!("[{index}:a:0]"))
             .collect::<String>();
         let duration = if loopback { "shortest" } else { "longest" };
         let graph = format!(
-            "{inputs}amix=inputs={audio_count}:duration={duration}:dropout_transition=2[aout]"
+            "{inputs}amix=inputs={audio_count}:duration={duration}:dropout_transition=2,aresample=async=1:first_pts=0[aout]"
         );
         command.args([
             "-filter_complex",
@@ -1831,7 +2054,7 @@ fn capture_command(
         command.arg("-shortest");
     }
     command
-        .args(["-c:v", "libx264", "-preset", "veryfast", "-b:v"])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-b:v"])
         .arg(bitrate)
         .args([
             "-vf",
@@ -1862,6 +2085,20 @@ fn capture_command(
     command
 }
 
+fn append_capture_video_input(command: &mut Command, fps: &str, source: Option<&ClipCaptureSource>) {
+    #[cfg(test)]
+    if source.is_some_and(|source| source.id == "test:synthetic") {
+        command.args(["-re", "-f", "lavfi", "-i"]).arg(format!("testsrc2=size=64x64:rate={fps}"));
+        return;
+    }
+    command.args(["-thread_queue_size", "512", "-f", "gdigrab", "-framerate"]).arg(fps);
+    if let Some(source) = source.filter(|source| source.kind == "screen") {
+        command.args(["-offset_x", &source.x.to_string(), "-offset_y", &source.y.to_string(), "-video_size", &format!("{}x{}", source.width, source.height)]);
+    }
+    let video_source = source.filter(|source| source.kind == "window").and_then(|source| source.id.strip_prefix("window:")).and_then(|id| usize::from_str_radix(id, 16).ok()).map(|handle| format!("hwnd={handle}"));
+    command.args(["-i", video_source.as_deref().unwrap_or("desktop")]);
+}
+
 #[tauri::command]
 pub async fn clips_replay_start(
     app: AppHandle,
@@ -1872,6 +2109,14 @@ pub async fn clips_replay_start(
     seconds: Option<u32>,
 ) -> Result<(), String> {
     ensure_ffmpeg(&app).await?;
+    let _ = (&state, &recorder);
+    tauri::async_runtime::spawn_blocking(move || clips_replay_start_inner(&app, fps, bitrate_mbps, seconds)).await.map_err(|error| error.to_string())?
+}
+
+fn clips_replay_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Option<u32>, seconds: Option<u32>) -> Result<(), String> {
+    let _operation = CAPTURE_OPERATION.lock().map_err(|_| "Recorder state unavailable")?;
+    let state = app.state::<ReplayState>();
+    let recorder = app.state::<RecorderState>();
     {
         let mut active_recording = recorder
             .0
@@ -1913,7 +2158,10 @@ pub async fn clips_replay_start(
         .clamp(4, 40);
     let directory = replay_dir(&app)?;
     clear_replay_segments(&directory)?;
-    let capture = start_replay_child(&app, &directory, seconds, fps, bitrate_mbps)?;
+    let source = selected_capture_source(&app)?;
+    let minimized = minimize_recording_window(&app, &source)?;
+    let mut capture = start_replay_child(&app, &directory, seconds, fps, bitrate_mbps).map_err(|error| { if minimized { restore_recording_window(&app); } error })?;
+    if minimized { capture.restore_main = Some(app.clone()); }
     *active = Some(ReplaySession {
         capture,
         directory,
@@ -1921,11 +2169,13 @@ pub async fn clips_replay_start(
         fps,
         bitrate_mbps,
     });
+    let _ = app.emit("slipi-clips-changed", ());
     Ok(())
 }
 
 #[tauri::command]
 pub fn clips_replay_stop(state: State<'_, ReplayState>) -> Result<(), String> {
+    let _operation = CAPTURE_OPERATION.lock().map_err(|_| "Recorder state unavailable")?;
     let mut active = state.0.lock().map_err(|_| "Replay state unavailable")?;
     let Some(mut replay) = active.take() else {
         return Ok(());
@@ -1935,20 +2185,29 @@ pub fn clips_replay_stop(state: State<'_, ReplayState>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn clips_replay_is_enabled(state: State<'_, ReplayState>) -> Result<bool, String> {
-    let mut active = state.0.lock().map_err(|_| "Replay state unavailable")?;
-    Ok(active
-        .as_mut()
-        .is_some_and(|session| session.capture.child.try_wait().ok().flatten().is_none()))
+    let mut active = match state.0.try_lock() {
+        Ok(active) => active,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(true),
+        Err(_) => return Err("Replay state unavailable".into()),
+    };
+    let ended = active.as_mut().is_some_and(|session| !matches!(session.capture.child.try_wait(), Ok(None)));
+    if ended && let Some(mut replay) = active.take() { let _ = replay.capture.stop(); }
+    Ok(active.is_some())
 }
 
 #[tauri::command]
 pub fn clips_replay_save(app: AppHandle, state: State<'_, ReplayState>) -> Result<String, String> {
-    let mut active = state.0.lock().map_err(|_| "Replay state unavailable")?;
-    let mut replay = active
+    let _operation = CAPTURE_OPERATION.lock().map_err(|_| "Recorder state unavailable")?;
+    let mut replay = state.0.lock().map_err(|_| "Replay state unavailable")?
         .take()
         .ok_or_else(|| "Replay buffer is not enabled".to_string())?;
-    replay.capture.stop()?;
+    // Keep SLIPI minimized while the encoder is replaced after a save.
+    let restore_main = replay.capture.restore_main.take();
+    let stopped = replay.capture.stop();
+    let list = replay.directory.join("list.txt");
+    let joined = replay.directory.join("joined.mp4");
     let result = (|| -> Result<String, String> {
+        stopped?;
         let mut segments: Vec<_> = fs::read_dir(&replay.directory)
             .map_err(|e| e.to_string())?
             .filter_map(Result::ok)
@@ -1973,8 +2232,6 @@ pub fn clips_replay_save(app: AppHandle, state: State<'_, ReplayState>) -> Resul
                     .into(),
             );
         }
-        let list = replay.directory.join("list.txt");
-        let joined = replay.directory.join("joined.mp4");
         let lines = segments
             .iter()
             .map(|path| {
@@ -1988,22 +2245,25 @@ pub fn clips_replay_save(app: AppHandle, state: State<'_, ReplayState>) -> Resul
             .join("\n");
         fs::write(&list, lines).map_err(|e| e.to_string())?;
         let ffmpeg = ffmpeg_path(&app)?;
-        let concat = hidden_command(&ffmpeg)
-            .args(["-y", "-f", "concat", "-safe", "0", "-i"])
+        let log = replay.directory.join("export.log");
+        let mut concat = hidden_command(&ffmpeg);
+        concat.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
             .arg(&list)
             .args(["-c", "copy"])
-            .arg(&joined)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !concat.status.success() {
-            return Err(String::from_utf8_lossy(&concat.stderr)
-                .chars()
-                .take(1200)
-                .collect());
+            .arg(&joined);
+        let (status, detail) = run_media_command(concat, &log, Duration::from_secs(120))?;
+        if !status.success() { return Err(detail.chars().take(1200).collect()); }
+        // A partial last segment must not make an underfilled buffer look full.
+        let mut probe = hidden_command(&ffmpeg);
+        probe.args(["-hide_banner", "-i"]).arg(&joined).args(["-t", "0", "-f", "null", "-"]);
+        let (_, detail) = run_media_command(probe, &log, Duration::from_secs(12))?;
+        if parse_media_duration(&detail).is_none_or(|duration| duration + 0.1 < replay.seconds as f64) {
+            return Err("Replay buffer is still filling. Wait until it has captured the selected duration.".into());
         }
         let output = clip_dir(&app)?.join(format!("SLIPI_replay_{}.mp4", chrono_stamp()));
-        let export = hidden_command(&ffmpeg)
-            .args(["-y", "-sseof"])
+        let pending = output.with_extension("mp4.exporting");
+        let mut export = hidden_command(&ffmpeg);
+        export.args(["-y", "-hide_banner", "-loglevel", "error", "-sseof"])
             .arg(format!("-{}", replay.seconds))
             .arg("-i")
             .arg(&joined)
@@ -2026,18 +2286,19 @@ pub fn clips_replay_save(app: AppHandle, state: State<'_, ReplayState>) -> Resul
                 "160k",
                 "-movflags",
                 "+faststart",
+                "-f",
+                "mp4",
             ])
-            .arg(&output)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !export.status.success() {
-            return Err(String::from_utf8_lossy(&export.stderr)
-                .chars()
-                .take(1200)
-                .collect());
+            .arg(&pending);
+        match run_media_command(export, &log, Duration::from_secs(600)) {
+            Ok((status, _)) if status.success() => fs::rename(&pending, &output).map_err(|error| error.to_string())?,
+            Ok((_, detail)) => { let _ = fs::remove_file(&pending); return Err(detail.chars().take(1200).collect()); }
+            Err(error) => { let _ = fs::remove_file(&pending); return Err(error); }
         }
         Ok(output.to_string_lossy().into_owned())
     })();
+    let _ = fs::remove_file(&list);
+    let _ = fs::remove_file(&joined);
     // Keep replay running after a save attempt; the buffer is briefly paused while segments are joined.
     match start_replay_child(
         &app,
@@ -2046,11 +2307,14 @@ pub fn clips_replay_save(app: AppHandle, state: State<'_, ReplayState>) -> Resul
         replay.fps,
         replay.bitrate_mbps,
     ) {
-        Ok(capture) => *active = Some(ReplaySession { capture, ..replay }),
+        Ok(mut capture) => {
+            capture.restore_main = restore_main;
+            *state.0.lock().map_err(|_| "Replay state unavailable")? = Some(ReplaySession { capture, ..replay });
+        }
         Err(error) => {
-            return Err(format!(
-                "Replay export ended, but the buffer could not restart: {error}"
-            ));
+            if let Some(app) = restore_main { restore_recording_window(&app); }
+            let detail = match &result { Ok(path) => format!(" Saved: {path}."), Err(previous) => format!(" {previous}") };
+            return Err(format!("Replay export ended, but the buffer could not restart: {error}.{detail}"));
         }
     }
     result
@@ -2058,6 +2322,7 @@ pub fn clips_replay_save(app: AppHandle, state: State<'_, ReplayState>) -> Resul
 
 #[tauri::command]
 pub fn clips_stop(state: State<'_, RecorderState>) -> Result<(), String> {
+    let _operation = CAPTURE_OPERATION.lock().map_err(|_| "Recorder state unavailable")?;
     let mut active = state.0.lock().map_err(|_| "Recorder state unavailable")?;
     let mut capture = active
         .take()
@@ -2066,23 +2331,35 @@ pub fn clips_stop(state: State<'_, RecorderState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn clips_stop_async(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || { let result = clips_stop(app.state()); let _ = app.emit("slipi-clips-changed", ()); result }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn clips_replay_stop_async(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || { let result = clips_replay_stop(app.state()); let _ = app.emit("slipi-clips-changed", ()); result }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn clips_replay_save_async(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || { let result = clips_replay_save(app.clone(), app.state()); let _ = app.emit("slipi-clips-changed", ()); result }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub fn clips_is_recording(state: State<'_, RecorderState>) -> Result<bool, String> {
-    let mut active = state.0.lock().map_err(|_| "Recorder state unavailable")?;
-    Ok(active
-        .as_mut()
-        .is_some_and(|capture| capture.child.try_wait().ok().flatten().is_none()))
+    let mut active = match state.0.try_lock() {
+        Ok(active) => active,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(true),
+        Err(_) => return Err("Recorder state unavailable".into()),
+    };
+    let ended = active.as_mut().is_some_and(|capture| !matches!(capture.child.try_wait(), Ok(None)));
+    if ended && let Some(mut capture) = active.take() { let _ = capture.stop(); }
+    Ok(active.is_some())
 }
 
 #[tauri::command]
 pub fn clips_open(app: AppHandle, path: String) -> Result<(), String> {
-    let folder = clip_dir(&app)?;
-    let candidate = PathBuf::from(path)
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    let base = folder.canonicalize().map_err(|e| e.to_string())?;
-    if !candidate.starts_with(base) {
-        return Err("Clip path is outside the SLIPI clips folder".into());
-    }
+    let candidate = checked_clip_path(&app, &path)?;
     norbanner_shell::launcher::open(&candidate.to_string_lossy()).map_err(|e| e.to_string())
 }
 
@@ -2095,78 +2372,68 @@ fn checked_clip_path(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())?;
     if !candidate.starts_with(folder)
         || !candidate.is_file()
-        || !candidate
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        || media_type(&candidate).is_none()
     {
         return Err("Clip path is outside the SLIPI clips folder".into());
     }
     Ok(candidate)
 }
 
+fn parse_media_duration(text: &str) -> Option<f64> {
+    let start = text.find("Duration: ")? + 10;
+    let value = text[start..].split([',', '\r', '\n']).next()?.trim();
+    let mut parts = value.split(':');
+    let hours = parts.next()?.parse::<f64>().ok()?; let minutes = parts.next()?.parse::<f64>().ok()?; let seconds = parts.next()?.parse::<f64>().ok()?;
+    if parts.next().is_some() || hours < 0.0 || !(0.0..60.0).contains(&minutes) || !(0.0..60.0).contains(&seconds) { return None; }
+    let duration = hours * 3600.0 + minutes * 60.0 + seconds;
+    (duration.is_finite() && duration >= 0.0).then_some(duration)
+}
+
+static PREVIEW_LOCK: Mutex<()> = Mutex::new(());
+
 #[tauri::command]
-pub fn clips_thumbnail(app: AppHandle, path: String) -> Result<Option<String>, String> {
-    let candidate = checked_clip_path(&app, &path)?;
-    let output = hidden_command(ffmpeg_path(&app)?)
-        .args(["-hide_banner", "-loglevel", "error", "-ss", "1", "-i"])
-        .arg(candidate)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=480:-2",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "pipe:1",
-        ])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(output.stdout)
-    )))
+pub async fn clips_preview(app: AppHandle, path: String) -> Result<ClipPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || clip_preview_inner(&app, &path)).await.map_err(|error| error.to_string())?
+}
+
+fn clip_preview_inner(app: &AppHandle, path: &str) -> Result<ClipPreview, String> {
+        use std::hash::{Hash, Hasher};
+        let _permit = PREVIEW_LOCK.lock().map_err(|_| "Preview state unavailable")?;
+        let candidate = checked_clip_path(&app, &path)?;
+        let metadata = candidate.metadata().map_err(|error| error.to_string())?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        candidate.hash(&mut hasher); metadata.len().hash(&mut hasher); metadata.modified().unwrap_or(UNIX_EPOCH).hash(&mut hasher);
+        let directory = data_dir(&app)?.join("media-preview-cache"); fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let stem = format!("{:x}", hasher.finish()); let image = directory.join(format!("{stem}.png")); let info = directory.join(format!("{stem}.txt"));
+        if !info.is_file() {
+            // A single bounded worker generates both the image and duration; no video decoding in the UI.
+            let mut command = hidden_command(ffmpeg_path(&app)?);
+            command.args(["-y", "-hide_banner", "-nostats", "-i"]).arg(&candidate)
+                .args(["-frames:v", "1", "-vf", "scale=480:270:force_original_aspect_ratio=decrease", "-threads", "1"]).arg(&image);
+            match run_media_command(command, &info, Duration::from_secs(12)) {
+                Ok((status, _)) if status.success() => {},
+                Ok(_) => { let _ = fs::remove_file(&image); },
+                Err(error) => { let _ = fs::remove_file(&image); let _ = fs::remove_file(&info); return Err(error); },
+            }
+            // Limit cache growth independently of the size of the user's video library.
+            let mut cached: Vec<_> = fs::read_dir(&directory).map_err(|error| error.to_string())?.filter_map(Result::ok).collect();
+            cached.sort_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).unwrap_or(UNIX_EPOCH));
+            let remove_count = cached.len().saturating_sub(64);
+            for entry in cached.into_iter().take(remove_count) { let _ = fs::remove_file(entry.path()); }
+        }
+        let thumbnail = fs::read(&image).ok().filter(|bytes| bytes.len() <= 2 * 1024 * 1024).map(|bytes| format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)));
+        let duration = if media_type(&candidate) == Some("photo") { None } else { parse_media_duration(&fs::read_to_string(&info).unwrap_or_default()) };
+        Ok(ClipPreview { thumbnail, duration })
 }
 
 #[tauri::command]
-pub fn clips_duration(app: AppHandle, path: String) -> Result<Option<u64>, String> {
-    let candidate = checked_clip_path(&app, &path)?;
-    let output = hidden_command(ffmpeg_path(&app)?)
-        .args(["-hide_banner", "-i"])
-        .arg(candidate)
-        .args(["-t", "0", "-f", "null", "-"])
-        .output()
-        .map_err(|error| error.to_string())?;
-    let text = String::from_utf8_lossy(&output.stderr);
-    let Some(start) = text.find("Duration: ") else {
-        return Ok(None);
-    };
-    let value = text[start + 10..]
-        .split([',', '\r', '\n'])
-        .next()
-        .unwrap_or_default()
-        .trim();
-    let parts: Vec<_> = value.split(':').collect();
-    if parts.len() != 3 {
-        return Ok(None);
-    }
-    let (Ok(hours), Ok(minutes), Ok(seconds)) = (
-        parts[0].parse::<u64>(),
-        parts[1].parse::<u64>(),
-        parts[2].parse::<f64>(),
-    ) else {
-        return Ok(None);
-    };
-    Ok(Some(
-        hours
-            .saturating_mul(3600)
-            .saturating_add(minutes.saturating_mul(60))
-            .saturating_add(seconds.max(0.0).round() as u64),
-    ))
+pub async fn clips_thumbnail(app: AppHandle, path: String) -> Result<Option<String>, String> {
+    Ok(clips_preview(app, path).await?.thumbnail)
+}
+
+#[tauri::command]
+pub async fn clips_duration(app: AppHandle, path: String) -> Result<Option<u64>, String> {
+    Ok(clips_preview(app, path).await?.duration.map(|duration| duration.round() as u64))
 }
 
 #[tauri::command]
@@ -2202,17 +2469,20 @@ pub fn clips_rename(app: AppHandle, path: String, name: String) -> Result<(), St
         .map_err(|error| error.to_string())?;
     if !candidate.starts_with(&folder)
         || !candidate.is_file()
-        || !candidate
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        || media_type(&candidate).is_none()
     {
         return Err("Clip path is outside the SLIPI clips folder".into());
     }
-    let stem = name.trim().trim_end_matches(".mp4").trim();
-    if stem.is_empty() || stem.len() > 120 || stem.chars().any(|ch| "\\/:*?\"<>|".contains(ch)) {
+    let extension = candidate.extension().and_then(|value| value.to_str()).unwrap_or("mp4");
+    let trimmed = name.trim();
+    let stem = trimmed.strip_suffix(&format!(".{extension}")).unwrap_or(trimmed).trim();
+    let device_name = stem.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&device_name.as_str())
+        || ["COM", "LPT"].iter().any(|prefix| device_name.strip_prefix(prefix).is_some_and(|suffix| suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')));
+    if stem.is_empty() || stem.len() > 120 || stem.ends_with('.') || reserved || stem.chars().any(|ch| ch.is_control() || "\\/:*?\"<>|".contains(ch)) {
         return Err("Clip name is empty or contains unsupported characters".into());
     }
-    let destination = folder.join(format!("{stem}.mp4"));
+    let destination = folder.join(format!("{stem}.{extension}"));
     if destination.exists() && destination != candidate {
         return Err("A clip with this name already exists".into());
     }
@@ -2221,14 +2491,7 @@ pub fn clips_rename(app: AppHandle, path: String, name: String) -> Result<(), St
 
 #[tauri::command]
 pub fn clips_delete(app: AppHandle, path: String) -> Result<(), String> {
-    let folder = clip_dir(&app)?;
-    let candidate = PathBuf::from(path)
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    let base = folder.canonicalize().map_err(|e| e.to_string())?;
-    if !candidate.starts_with(base) {
-        return Err("Clip path is outside the SLIPI clips folder".into());
-    }
+    let candidate = checked_clip_path(&app, &path)?;
     fs::remove_file(candidate).map_err(|e| e.to_string())
 }
 
@@ -2340,83 +2603,93 @@ fn tasklist_processes() -> Result<Vec<(String, u32)>, String> {
         .collect())
 }
 
-#[tauri::command]
-pub fn fps_overlay_set(
-    app: AppHandle,
-    fps: State<'_, FpsRuntime>,
-    enabled: bool,
-) -> Result<(), String> {
-    if enabled {
-        start_fps(&fps)?;
-        if app.get_webview_window("fps-overlay").is_none() {
-            let window = WebviewWindowBuilder::new(
-                &app,
-                "fps-overlay",
-                WebviewUrl::App("index.html?fps=1".into()),
-            )
-            .data_directory(webview_data_dir(&app))
-            .additional_browser_args(BROWSER_ARGS)
-            .title("SLIPI FPS")
-            .decorations(false)
-            .transparent(true)
-            .shadow(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .focused(false)
-            .resizable(false)
-            .inner_size(300.0, 62.0)
-            .position(12.0, 12.0)
-            .visible(true)
-            .build()
-            .map_err(|e| e.to_string())?;
-            let position = fps_widget_settings().position as i32;
-            if let Ok(Some(monitor)) = app.primary_monitor() {
-                let size = monitor.size();
-                let width = 300_i32;
-                let height = 62_i32;
-                let x = match position % 3 {
-                    0 => 10,
-                    1 => (size.width as i32 - width) / 2,
-                    _ => size.width as i32 - width - 10,
-                };
-                let y = if position < 3 {
-                    10
-                } else {
-                    size.height as i32 - height - 10
-                };
-                let _ = window.set_position(PhysicalPosition::new(x.max(0), y.max(0)));
-            }
-            window
-                .set_ignore_cursor_events(true)
-                .map_err(|e| e.to_string())?;
-        }
-    } else {
-        if let Some(window) = app.get_webview_window("fps-overlay") {
-            window.close().map_err(|e| e.to_string())?;
-        }
-        if let Ok(mut child) = fps.child.lock()
-            && let Some(mut process) = child.take()
-        {
-            let _ = process.kill();
-            let _ = process.wait();
-        }
-        if let Ok(mut frames) = fps.frames.lock() {
-            frames.clear();
-        }
-    }
+
+static WIDGET_WINDOW_LOCK:Mutex<()>=Mutex::new(());
+
+fn normalized_widget(mut settings:FpsWidgetSettings)->FpsWidgetSettings {
+    settings.size=settings.size.clamp(10,24);settings.alpha=settings.alpha.clamp(20,255);
+    settings.position=settings.position.min(5);
+    settings.scale=if settings.scale.is_finite(){settings.scale.clamp(0.6,2.5)}else{1.0};
+    if !["violet","glass","minimal"].contains(&settings.theme.as_str()){settings.theme="violet".into();}
+    settings
+}
+fn widget_dimensions(settings:&FpsWidgetSettings)->(u32,u32){
+    let rows=[settings.fps,settings.cpu,settings.gpu,settings.ram,settings.ping].into_iter().filter(|v|*v).count().max(1);
+    ((330.0*settings.scale).round()as u32,((52.0+rows as f64*(settings.size as f64+8.0)+if settings.editing{82.0}else{0.0})*settings.scale).round()as u32)
+}
+fn place_widget(app:&AppHandle,window:&tauri::WebviewWindow,settings:&FpsWidgetSettings)->Result<(),String>{
+    let (logical_width,logical_height)=widget_dimensions(settings);
+    let dpi=window.scale_factor().unwrap_or(1.0);
+    let (width,height)=((logical_width as f64*dpi).round()as u32,(logical_height as f64*dpi).round()as u32);
+    window.set_size(tauri::PhysicalSize::new(width,height)).map_err(|e|e.to_string())?;
+    let monitors=app.available_monitors().map_err(|e|e.to_string())?;
+    let monitor=monitors.iter().find(|monitor|{
+        if let(Some(x),Some(y))=(settings.x,settings.y){let p=monitor.position();let size=monitor.size();x>=p.x&&y>=p.y&&x<p.x+size.width as i32&&y<p.y+size.height as i32}else{false}
+    }).or(monitors.first()).ok_or("No monitor is available")?;
+    let bounds=monitor.size();let origin=monitor.position();
+    let x=settings.x.unwrap_or_else(||origin.x+match settings.position%3{0=>12,1=>(bounds.width as i32-width as i32)/2,_=>bounds.width as i32-width as i32-12});
+    let y=settings.y.unwrap_or_else(||origin.y+if settings.position<3{12}else{bounds.height as i32-height as i32-12});
+    let max_x=origin.x+(bounds.width.saturating_sub(width))as i32;let max_y=origin.y+(bounds.height.saturating_sub(height))as i32;
+    window.set_position(PhysicalPosition::new(x.clamp(origin.x,max_x),y.clamp(origin.y,max_y))).map_err(|e|e.to_string())?;
+    window.set_ignore_cursor_events(!settings.editing).map_err(|e|e.to_string())?;
+    window.set_always_on_top(true).map_err(|e|e.to_string())?;
+    app.emit("slipi-widget-settings",settings).map_err(|e|e.to_string())?;
     Ok(())
 }
-
-#[tauri::command]
-pub fn fps_overlay_is_enabled(app: AppHandle) -> bool {
-    app.get_webview_window("fps-overlay").is_some()
+fn widget_set_blocking(app:AppHandle,enabled:bool)->Result<(),String>{
+    let _guard=WIDGET_WINDOW_LOCK.lock().map_err(|_|"Widget state unavailable")?;
+    {let mut settings=fps_widget_settings();settings.enabled=enabled;if !enabled{settings.editing=false;}save_widget(settings)?;}
+    if !enabled{
+        if let Some(window)=app.get_webview_window("fps-overlay"){window.hide().map_err(|e|e.to_string())?;}
+        let fps=app.state::<FpsRuntime>();
+        if let Ok(mut slot)=fps.child.lock(){if let Some(mut process)=slot.take(){let _=process.kill();let _=process.wait();}}
+        if let Ok(mut frames)=fps.frames.lock(){frames.clear();}
+        app.emit("slipi-widget-visible",false).map_err(|e|e.to_string())?;
+        return Ok(())
+    }
+    let settings=fps_widget_settings();
+    // FPS is an optional provider, not a prerequisite for the CPU/RAM widget.
+    if settings.fps{if let Err(error)=start_fps(&app.state::<FpsRuntime>()){let _=app.emit("slipi-widget-provider-error",error);}}
+    let window=if let Some(window)=app.get_webview_window("fps-overlay"){window}else{
+        // Build from this blocking worker. On Windows WebView2 creation is asynchronous;
+        // invoking build from a synchronous IPC/main-thread callback deadlocks its message pump.
+        WebviewWindowBuilder::new(&app,"fps-overlay",WebviewUrl::App("index.html?fps=1".into()))
+            .data_directory(webview_data_dir(&app)).additional_browser_args(BROWSER_ARGS)
+            .title("SLIPI CONTROL Widget").decorations(false).transparent(true).shadow(false)
+            .always_on_top(true).skip_taskbar(true).focused(false).resizable(false)
+            .inner_size(330.0,190.0).position(12.0,12.0).visible(false)
+            .build().map_err(|e|format!("Could not open widget: {e}"))?
+    };
+    place_widget(&app,&window,&settings)?;window.show().map_err(|e|e.to_string())?;
+    app.emit("slipi-widget-visible",true).map_err(|e|e.to_string())?;Ok(())
 }
-
 #[tauri::command]
-pub fn fps_current(
+pub async fn fps_overlay_set(app:AppHandle,enabled:bool)->Result<(),String>{tauri::async_runtime::spawn_blocking(move||widget_set_blocking(app,enabled)).await.map_err(|e|e.to_string())?}
+#[tauri::command]
+pub fn fps_overlay_is_enabled(app:AppHandle)->bool{app.get_webview_window("fps-overlay").and_then(|w|w.is_visible().ok()).unwrap_or(false)}
+#[tauri::command]
+pub async fn fps_widget_edit_set(app:AppHandle,enabled:bool)->Result<FpsWidgetSettings,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let mut settings=fps_widget_settings();settings.editing=enabled;
+        save_widget(settings.clone())?;
+        if enabled{widget_set_blocking(app.clone(),true)?;}else if let Some(window)=app.get_webview_window("fps-overlay"){place_widget(&app,&window,&settings)?;}
+        app.emit("slipi-widget-settings",&settings).map_err(|e|e.to_string())?;Ok(settings)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+pub async fn fps_widget_position_save(app:AppHandle,x:i32,y:i32)->Result<FpsWidgetSettings,String>{tauri::async_runtime::spawn_blocking(move||{let mut settings=fps_widget_settings();settings.x=Some(x);settings.y=Some(y);let settings=save_widget(settings)?;app.emit("slipi-widget-settings",&settings).map_err(|e|e.to_string())?;Ok(settings)}).await.map_err(|e|e.to_string())?}
+#[tauri::command]
+pub async fn fps_widget_action(app:AppHandle,action:String)->Result<(),String>{crate::hotkeys::perform_action(app,action).await}
+#[tauri::command]
+pub async fn fps_widget_focus_main(app:AppHandle)->Result<(),String>{let window=app.get_webview_window("main").ok_or("Main window is unavailable")?;window.unminimize().map_err(|e|e.to_string())?;window.show().map_err(|e|e.to_string())?;window.set_focus().map_err(|e|e.to_string())}
+
+fn fps_current_blocking(
     fps: State<'_, FpsRuntime>,
     game: State<'_, GameRuntime>,
 ) -> Result<Option<u32>, String> {
+    if !fps_widget_settings().fps {
+        return Ok(None);
+    }
     let name = game
         .0
         .lock()
@@ -2444,6 +2717,9 @@ pub fn fps_current(
     Ok((average > 0.0).then_some((1000.0 / average).round() as u32))
 }
 
+#[tauri::command]
+pub async fn fps_current(app:AppHandle)->Result<Option<u32>,String>{tauri::async_runtime::spawn_blocking(move||fps_current_blocking(app.state(),app.state())).await.map_err(|e|e.to_string())?}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FpsWidgetStats {
@@ -2451,9 +2727,9 @@ pub struct FpsWidgetStats {
     pub ping_ms: Option<u32>,
 }
 
-#[tauri::command]
-pub fn fps_widget_stats() -> FpsWidgetStats {
-    let gpu_percent = hidden_command("nvidia-smi.exe")
+fn fps_widget_stats_blocking() -> FpsWidgetStats {
+    let settings = fps_widget_settings();
+    let gpu_percent = settings.gpu.then(|| hidden_command("nvidia-smi.exe")
         .args([
             "--query-gpu=utilization.gpu",
             "--format=csv,noheader,nounits",
@@ -2466,31 +2742,36 @@ pub fn fps_widget_stats() -> FpsWidgetStats {
                 .lines()
                 .next()
                 .and_then(|line| line.trim().parse::<u32>().ok())
-        });
-    let ping_ms = hidden_command("ping.exe")
+        })).flatten();
+    let ping_ms = settings.ping.then(|| hidden_command("ping.exe")
         .args(["-n", "1", "-w", "700", "1.1.1.1"])
         .output()
         .ok()
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .find_map(|token| {
-                    let value = token
-                        .split_once('=')
-                        .map(|(_, value)| value)
-                        .or_else(|| token.split_once('<').map(|(_, value)| value))?;
-                    let digits: String = value
-                        .chars()
-                        .take_while(|character| character.is_ascii_digit())
-                        .collect();
-                    digits.parse::<u32>().ok()
-                })
-        });
+        .filter(|output| output.status.success())
+        .and_then(|output| parse_ping_latency(&output.stdout))).flatten();
     FpsWidgetStats {
         gpu_percent,
         ping_ms,
     }
 }
+
+fn parse_ping_latency(output: &[u8]) -> Option<u32> {
+    output.split(|byte| byte.is_ascii_whitespace()).find_map(|token| {
+        let separator = token.iter().position(|byte| matches!(*byte, b'=' | b'<'))?;
+        let value = &token[separator + 1..];
+        let digits = value.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        // Windows ping uses ms in English and мс in Russian. Read the raw units
+        // because redirected Russian output can use OEM CP866 or Windows-1251.
+        let unit = &value[digits..];
+        if digits == 0 || ![b"ms".as_slice(), "мс".as_bytes(), &[0xac, 0xe1], &[0xec, 0xf1]].contains(&unit) {
+            return None;
+        }
+        std::str::from_utf8(&value[..digits]).ok()?.parse().ok()
+    })
+}
+
+#[tauri::command]
+pub async fn fps_widget_stats()->Result<FpsWidgetStats,String>{tauri::async_runtime::spawn_blocking(fps_widget_stats_blocking).await.map_err(|e|e.to_string())}
 
 fn legacy_setting(name: &str, fallback: &str) -> String {
     let Some(local) = local_app_data() else {
@@ -2502,78 +2783,16 @@ fn legacy_setting(name: &str, fallback: &str) -> String {
         .to_owned()
 }
 
+fn widget_settings_path()->Result<PathBuf,String>{let root=local_app_data().map(PathBuf::from).ok_or("LOCALAPPDATA unavailable")?.join("SLIPI CONTROL");fs::create_dir_all(&root).map_err(|e|e.to_string())?;Ok(root.join("widget.json"))}
 #[tauri::command]
-pub fn fps_widget_settings() -> FpsWidgetSettings {
-    let read_bool = |name| legacy_setting(&format!("widget-{name}.txt"), "1") != "0";
-    FpsWidgetSettings {
-        cpu: read_bool("cpu"),
-        gpu: read_bool("gpu"),
-        ram: read_bool("ram"),
-        ping: read_bool("ping"),
-        size: legacy_setting("widget-size.txt", "12")
-            .parse()
-            .unwrap_or(12)
-            .clamp(10, 20),
-        alpha: legacy_setting("widget-alpha.txt", "150")
-            .parse()
-            .unwrap_or(150)
-            .clamp(30, 255),
-        position: legacy_setting("widgetpos.txt", "0")
-            .parse()
-            .unwrap_or(0)
-            .min(5),
-    }
+pub fn fps_widget_settings()->FpsWidgetSettings{
+    if let Ok(path)=widget_settings_path(){if let Ok(settings)=read_json::<FpsWidgetSettings>(&path){return normalized_widget(settings)}}
+    let read_bool=|name|legacy_setting(&format!("widget-{name}.txt"),"1")!="0";
+    normalized_widget(FpsWidgetSettings{cpu:read_bool("cpu"),gpu:read_bool("gpu"),ram:read_bool("ram"),ping:read_bool("ping"),size:legacy_setting("widget-size.txt","12").parse().unwrap_or(12),alpha:legacy_setting("widget-alpha.txt","150").parse().unwrap_or(150),position:legacy_setting("widgetpos.txt","0").parse().unwrap_or(0),..Default::default()})
 }
-
+fn save_widget(settings:FpsWidgetSettings)->Result<FpsWidgetSettings,String>{let _guard=DATA_WRITE_LOCK.lock().map_err(|_|"Settings store unavailable")?;let settings=normalized_widget(settings);write_json(&widget_settings_path()?,&settings)?;Ok(settings)}
 #[tauri::command]
-pub fn fps_widget_settings_save(settings: FpsWidgetSettings) -> Result<FpsWidgetSettings, String> {
-    let root = local_app_data()
-        .map(PathBuf::from)
-        .ok_or("LOCALAPPDATA is unavailable")?
-        .join("SLIPI CONTROL");
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    fs::write(
-        root.join("widget-cpu.txt"),
-        if settings.cpu { "1" } else { "0" },
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        root.join("widget-gpu.txt"),
-        if settings.gpu { "1" } else { "0" },
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        root.join("widget-ram.txt"),
-        if settings.ram { "1" } else { "0" },
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        root.join("widget-ping.txt"),
-        if settings.ping { "1" } else { "0" },
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        root.join("widget-size.txt"),
-        settings.size.clamp(10, 20).to_string(),
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        root.join("widget-alpha.txt"),
-        settings.alpha.clamp(30, 255).to_string(),
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        root.join("widgetpos.txt"),
-        settings.position.min(5).to_string(),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(FpsWidgetSettings {
-        size: settings.size.clamp(10, 20),
-        alpha: settings.alpha.clamp(30, 255),
-        position: settings.position.min(5),
-        ..settings
-    })
-}
+pub async fn fps_widget_settings_save(app:AppHandle,settings:FpsWidgetSettings)->Result<FpsWidgetSettings,String>{tauri::async_runtime::spawn_blocking(move||{let settings=save_widget(settings)?;if let Some(window)=app.get_webview_window("fps-overlay"){place_widget(&app,&window,&settings)?;}app.emit("slipi-widget-settings",&settings).map_err(|e|e.to_string())?;Ok(settings)}).await.map_err(|e|e.to_string())?}
 
 fn chrono_stamp() -> String {
     // Epoch-based names avoid a clock dependency and collisions.
@@ -2587,6 +2806,28 @@ fn chrono_stamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ping_latency_ignores_packet_bytes_and_handles_english_and_russian_output() {
+        for (output, expected) in [
+            (b"Reply from 1.1.1.1: bytes=32 time=7ms TTL=57".as_slice(), 7),
+            (b"Reply from 1.1.1.1: bytes=32 time<1ms TTL=57".as_slice(), 1),
+            ("Ответ от 1.1.1.1: число байт=32 время=19мс TTL=57".as_bytes(), 19),
+            (b"1.1.1.1: =32 \xa2\xe0\xa5\xac\xef=17\xac\xe1 TTL=57".as_slice(), 17),
+            (b"1.1.1.1: =32 \xe2\xf0\xe5\xec\xff<1\xec\xf1 TTL=57".as_slice(), 1),
+        ] {
+            assert_eq!(parse_ping_latency(output), Some(expected));
+        }
+        for output in [
+            b"Request timed out.".as_slice(),
+            b"Reply from 192.168.1.1: Destination host unreachable.".as_slice(),
+            b"Packets: Sent = 1, Received = 0, Lost = 1 (100% loss)".as_slice(),
+            b"bytes=32 TTL=57".as_slice(),
+            b"time=4294967296ms".as_slice(),
+            b"time=ms".as_slice(),
+        ] {
+            assert_eq!(parse_ping_latency(output), None);
+        }
+    }
     #[test]
     fn process_names_are_normalized_and_paths_rejected() {
         assert_eq!(normalized_process("  CS2.EXE ").unwrap(), "CS2");
@@ -2611,6 +2852,90 @@ mod tests {
             read_json::<Vec<String>>(&file).unwrap(),
             vec!["second", "third"]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn clips_keep_only_requested_media_in_memory_without_removing_older_files() {
+        let root = std::env::temp_dir().join(format!("slipi-library-test-{}", chrono_stamp()));
+        fs::create_dir_all(&root).unwrap();
+        for index in 0..24 {
+            let extension = if index % 2 == 0 { "MP4" } else { "png" };
+            let mut file = fs::File::create(root.join(format!("Moment-{index:02}.{extension}"))).unwrap();
+            file.write_all(&vec![1; index + 1]).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + index as u64)).unwrap();
+        }
+        fs::write(root.join("unfinished.mp4.recording"), b"pending").unwrap();
+        fs::write(root.join("unrelated.txt"), b"keep").unwrap();
+        fs::write(root.join("empty.mp4"), b"").unwrap();
+        fs::create_dir(root.join("directory.mp4")).unwrap();
+        let latest = read_clip_library(&root, 8, "", "newest").unwrap();
+        assert_eq!((latest.items.len(), latest.total, latest.matched), (8, 24, 24));
+        assert_eq!(latest.items[0].name, "Moment-23.png");
+        assert_eq!(latest.items[7].name, "Moment-16.MP4");
+        let photos = read_clip_library(&root, 4, ".PNG", "name").unwrap();
+        assert_eq!((photos.items.len(), photos.total, photos.matched), (4, 24, 12));
+        assert_eq!(photos.items[0].name, "Moment-01.png");
+        assert!(photos.items.iter().all(|item| item.media_type == "photo"));
+        assert_eq!(read_clip_library(&root, 1, "", "size").unwrap().items[0].bytes, 24);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 28);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn media_duration_parser_handles_fractional_hours_and_invalid_metadata() {
+        assert_eq!(parse_media_duration("Duration: 01:02:03.25, start: 0"), Some(3723.25));
+        for value in ["Duration: N/A", "Duration: 00:00:NaN", "Duration: -1:00:00", "Duration: 00:60:00", "Duration: 00:00:01:00", "missing"] {
+            assert_eq!(parse_media_duration(value), None, "{value}");
+        }
+    }
+    #[test]
+    fn recorder_uses_selected_window_and_opens_video_before_both_audio_inputs() {
+        let source = ClipCaptureSource { id: "window:123abc".into(), title: "Game".into(), kind: "window".into(), x: 0, y: 0, width: 641, height: 479 };
+        let command = capture_command_source(PathBuf::from("ffmpeg.exe"), &["Microphone".into()], true, "60", "12M", Path::new("clip.mp4"), false, None, None, Some(&source));
+        let args: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+        let inputs: Vec<_> = args.windows(2).filter(|pair| pair[0] == "-i").map(|pair| pair[1].as_str()).collect();
+        assert_eq!(inputs, vec!["hwnd=1194684", "pipe:0", "audio=Microphone"]);
+        assert!(args.iter().any(|argument| argument.contains("amix=inputs=2:duration=shortest")));
+        assert!(args.iter().any(|argument| argument == "-shortest"));
+        assert!(!args.iter().any(|argument| ["-ss", "-sseof", "-t"].contains(&argument.as_str())));
+    }
+    #[test]
+    fn recorder_uses_explicit_monitor_coordinates() {
+        let source = ClipCaptureSource { id: "screen:-1920,0".into(), title: "Second monitor".into(), kind: "screen".into(), x: -1920, y: 0, width: 1920, height: 1080 };
+        let command = capture_command_source(PathBuf::from("ffmpeg.exe"), &[], false, "30", "8M", Path::new("clip.mp4"), false, None, None, Some(&source));
+        let args: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["-offset_x", "-1920"]));
+        assert!(args.windows(2).any(|pair| pair == ["-video_size", "1920x1080"]));
+        assert!(args.windows(2).any(|pair| pair == ["-i", "desktop"]));
+    }
+    #[test]
+    #[cfg(windows)]
+    fn bounded_media_process_is_killed_and_reaped_on_timeout() {
+        let mut child = hidden_command("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        assert_eq!(wait_media_process(&mut child, Duration::from_millis(100)).unwrap_err(), "MEDIA_PROCESS_TIMEOUT");
+        assert!(child.try_wait().unwrap().is_some());
+    }
+    #[test]
+    #[ignore = "Set SLIPI_FFMPEG_TEST_BIN to an installed FFmpeg; uses synthetic video only"]
+    fn synthetic_capture_waits_for_first_frame_and_finalizes_without_leading_trim() {
+        let ffmpeg = PathBuf::from(std::env::var_os("SLIPI_FFMPEG_TEST_BIN").expect("SLIPI_FFMPEG_TEST_BIN"));
+        let root = std::env::temp_dir().join(format!("slipi-capture-test-{}", chrono_stamp()));
+        fs::create_dir_all(&root).unwrap();
+        let output = root.join("synthetic.mp4");
+        let source = ClipCaptureSource { id: "test:synthetic".into(), title: "Synthetic".into(), kind: "test".into(), x: 0, y: 0, width: 64, height: 64 };
+        let mut session = spawn_capture(ffmpeg.clone(), &[], false, "30", "4M", &output, false, None, None, Some(&source)).unwrap();
+        assert!(!output.exists(), "A recording must remain hidden until it is finalized");
+        assert!(session.child.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(1200));
+        session.stop().unwrap();
+        session.stop().unwrap();
+        assert!(output.is_file());
+        assert!(!output.with_extension("mp4.recording").exists());
+        let mut decode = hidden_command(ffmpeg);
+        decode.args(["-hide_banner", "-i"]).arg(&output).args(["-vf", "showinfo", "-frames:v", "1", "-f", "null", "-"]);
+        let (status, detail) = run_media_command(decode, &root.join("decode.log"), Duration::from_secs(12)).unwrap();
+        assert!(status.success(), "{detail}");
+        assert!(detail.contains("pts_time:0"), "The first frame must start at zero: {detail}");
+        assert!(parse_media_duration(&detail).is_some_and(|duration| duration >= 1.0));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

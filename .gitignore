@@ -15,3 +15,5 @@ FIRMA-DE-CODIGO.md
 release/
 source-manifest.json
 apps/slipi/src-tauri/gen/
+
+.slipi-binary-updates/

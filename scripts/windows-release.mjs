@@ -18,8 +18,12 @@ export function packWindows(root,exe,output,version) {
     const zipBytes=fs.readFileSync(zip);
     const manifest={schema:1,repository,platform:'windows-x64',version,archive:{name,url:`https://github.com/${repository}/releases/download/v${version}/${name}`,size:zipBytes.length,sha256:hash(zipBytes)},executable:{name:'SLIPI_CONTROL.exe',size:bytes.length,sha256:hash(bytes)}};
     fs.writeFileSync(path.join(output,'latest-windows.json'),JSON.stringify(manifest,null,2)+'\n');
-    const standalone=path.join(output,`SLIPI_CONTROL-${version}-windows-x64.exe`);fs.writeFileSync(standalone,bytes);
-    return {zip,standalone,manifest:path.join(output,'latest-windows.json'),sha256:manifest.archive.sha256};
+    const standalone=path.join(output,'SLIPI CONTROL.exe');fs.writeFileSync(standalone,bytes);
+    // The canonical update archive is unchanged so 0.3.4 clients can install this release.
+    // The user-facing download uses the requested display name inside and outside its ZIP.
+    fs.renameSync(path.join(stage,'SLIPI_CONTROL.exe'),path.join(stage,'SLIPI CONTROL.exe'));
+    const portable=path.join(output,'SLIPI CONTROL.zip');archive('Create',stage,portable);
+    return {zip,portable,standalone,manifest:path.join(output,'latest-windows.json'),sha256:manifest.archive.sha256};
   } finally {fs.rmSync(stage,{recursive:true,force:true});}
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) {

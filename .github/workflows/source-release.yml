@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing version tag, for example v0.3.4'
+        description: 'Existing version tag, for example v0.4.0'
         required: true
 permissions:
   contents: write
@@ -56,6 +56,11 @@ jobs:
           $env:SLIPI_PLAYWRIGHT_MODULE = "$env:RUNNER_TEMP/slipi-ui-test/node_modules/playwright"
           node tests/update-ui.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Update UI test failed' }
+          node tests/hub-ui.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Gaming Hub UI test failed' }
+      - name: Test user installation and desktop shortcuts
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/installation.test.ps1
       - name: Test and validate native code
         run: cargo test --locked --release -p slipi-control
       - name: Build Windows executable
@@ -75,7 +80,8 @@ jobs:
         with:
           name: SLIPI_CONTROL-${{ env.RELEASE_VERSION }}-windows-x64
           path: |
-            ${{ runner.temp }}/source-release/SLIPI_CONTROL-${{ env.RELEASE_VERSION }}-windows-x64.exe
+            ${{ runner.temp }}/source-release/SLIPI CONTROL.exe
+            ${{ runner.temp }}/source-release/SLIPI CONTROL.zip
             ${{ runner.temp }}/source-release/SLIPI_CONTROL-${{ env.RELEASE_VERSION }}-windows-x64.zip
           if-no-files-found: error
       - name: Publish Windows and source assets
@@ -86,14 +92,18 @@ jobs:
         run: |
           gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes --title "SLIPI CONTROL $env:RELEASE_VERSION"
+            $notesFile = 'docs/RELEASE_' + $env:RELEASE_VERSION + '_RU.md'
+            $notesArgs = @('--generate-notes')
+            if (Test-Path -LiteralPath $notesFile) { $notesArgs = @('--notes-file', $notesFile) }
+            gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --verify-tag --draft @notesArgs --title "SLIPI CONTROL $env:RELEASE_VERSION"
             if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
           }
           $assets = @(
             "$env:RUNNER_TEMP/source-release/SLIPI_CONTROL-$env:RELEASE_VERSION-source.zip",
             "$env:RUNNER_TEMP/source-release/latest-source.json",
             "$env:RUNNER_TEMP/source-release/SLIPI_CONTROL-$env:RELEASE_VERSION-windows-x64.zip",
-            "$env:RUNNER_TEMP/source-release/SLIPI_CONTROL-$env:RELEASE_VERSION-windows-x64.exe",
+            "$env:RUNNER_TEMP/source-release/SLIPI CONTROL.exe",
+            "$env:RUNNER_TEMP/source-release/SLIPI CONTROL.zip",
             "$env:RUNNER_TEMP/source-release/latest-windows.json"
           )
           gh release upload $env:RELEASE_TAG @assets --repo $env:GITHUB_REPOSITORY

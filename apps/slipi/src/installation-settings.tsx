@@ -1,0 +1,13 @@
+import {useEffect,useState} from 'react';
+import {invoke} from '@tauri-apps/api/core';
+const labels={
+ ru:{title:'Установка и рабочий стол',body:'Установите SLIPI CONTROL для своей учётной записи Windows и создайте ярлык. Права администратора не нужны. Прицелы, настройки и клипы сохраняются.',install:'Установить и создать ярлык',shortcut:'Создать ярлык на рабочем столе',installed:'Приложение запущено из установленной папки.',portable:'Сейчас запущена переносимая версия.',working:'Подготавливаем…',done:'Готово. Ярлык «SLIPI CONTROL» доступен на рабочем столе.',failed:'Не удалось завершить установку: ',isolated:'Изолированный профиль разработки нельзя установить. Запустите обычную версию приложения.',current:'Текущий файл'},
+ en:{title:'Installation and desktop',body:'Install SLIPI CONTROL for your Windows account and create a shortcut. Administrator rights are not required. Crosshairs, settings and clips are preserved.',install:'Install and create shortcut',shortcut:'Create desktop shortcut',installed:'The app is running from its installed folder.',portable:'The portable app is currently running.',working:'Preparing…',done:'Done. The “SLIPI CONTROL” shortcut is on your desktop.',failed:'Could not complete installation: ',isolated:'An isolated development profile cannot be installed. Start the app with its normal profile.',current:'Current executable'},
+};
+export function InstallationSettings({language}:{language:'ru'|'en'}){
+ const t=labels[language];
+ const [status,setStatus]=useState<{installed:boolean;executable:string;portableProfile:boolean}|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
+ useEffect(()=>{let live=true;void invoke<typeof status>('installation_status').then(v=>{if(live)setStatus(v)}).catch(()=>{});return()=>{live=false}},[]);
+ const install=async(shortcutOnly:boolean)=>{setBusy(true);setMessage('');try{await invoke('install_for_user',{shortcutOnly,language});setMessage(t.done)}catch(error){setMessage(t.failed+(String(error).includes('portable-profile-install')?t.isolated:String(error)))}finally{setBusy(false)}};
+ return <section className="slipi-panel slipi-installation"><h2>{t.title}</h2><p>{t.body}</p><p className="slipi-footnote">{status?.installed?t.installed:t.portable}</p><div className="slipi-card-actions"><button className="slipi-primary" disabled={busy||Boolean(status?.portableProfile)} onClick={()=>void install(false)}>{busy?t.working:t.install}</button><button className="slipi-secondary" disabled={busy||Boolean(status?.portableProfile)} onClick={()=>void install(true)}>{t.shortcut}</button></div>{status?.executable?<details><summary>{t.current}</summary><code>{status.executable}</code></details>:null}{message?<p role="status">{message}</p>:null}</section>;
+}

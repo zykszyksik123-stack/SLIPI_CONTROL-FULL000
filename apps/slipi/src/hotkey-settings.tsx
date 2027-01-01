@@ -1,0 +1,31 @@
+import {useEffect,useState} from "react";
+import {invoke} from "@tauri-apps/api/core";
+import "./widget.css";
+type Language="ru"|"en";
+export type HotkeyBinding={action:string;shortcut:string;label:string};
+const actions=["record","replay","crosshair","widget","widgetEdit","main"];
+const defaults=["Ctrl+Shift+F8","Ctrl+Shift+F9","Ctrl+Shift+F10","Ctrl+Shift+F11","Ctrl+Shift+F12","Ctrl+Shift+Home"];
+const names={ru:["Начать / остановить запись","Сохранить повтор","Включить / скрыть прицел","Показать / скрыть виджет","Редактировать виджет","Открыть SLIPI CONTROL"],en:["Start / stop recording","Save instant replay","Show / hide crosshair","Show / hide widget","Edit widget","Open SLIPI CONTROL"]};
+export function hotkeyError(error:unknown,language:Language){const code=String(error);const ru=language==="ru";if(code.includes("hotkey_conflict"))return ru?"Эта комбинация уже назначена другому действию.":"This shortcut is assigned to another action.";if(code.includes("hotkey_unavailable"))return ru?"Клавиша занята Windows или другой программой. Выберите другую.":"Windows or another application uses this shortcut. Choose another.";if(code.includes("hotkey_"))return ru?"Не удалось назначить клавишу. Выберите одну клавишу с модификаторами или без них.":"Could not assign this shortcut. Choose one key, with or without modifiers.";return code;}
+export function HotkeyCapture({binding,onChange,language}:{binding:HotkeyBinding;onChange:(binding:HotkeyBinding)=>Promise<void>;language:Language}){
+ const [capture,setCapture]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState("");const ru=language==="ru";
+ useEffect(()=>{if(!capture)return;let live=true;const end=()=>{setCapture(false);void invoke("hotkey_capture_set",{active:false}).catch(e=>{if(live)setError(hotkeyError(e,language));});};
+ const listener=(event:KeyboardEvent)=>{event.preventDefault();event.stopImmediatePropagation();if(event.key==="Escape"){end();return;}if(event.repeat||["Control","Alt","Shift","Meta","AltGraph"].includes(event.key))return;
+ const code=event.code;if(!code||code==="Unidentified"){setError(ru?"Эта клавиша не поддерживается.":"This key is not supported.");return;}const mods=[event.ctrlKey?"Ctrl":"",event.altKey?"Alt":"",event.shiftKey?"Shift":"",event.metaKey?"Win":""].filter(Boolean);const labelKey=event.key===" "?"Space":event.key.length===1?event.key.toLocaleUpperCase():event.key;
+ setBusy(true);void onChange({...binding,shortcut:[...mods,code].join("+"),label:[...mods,labelKey].join(" + ")}).then(end).catch(e=>setError(hotkeyError(e,language))).finally(()=>setBusy(false));};
+ window.addEventListener("keydown",listener,true);window.addEventListener("blur",end);const timeout=setTimeout(end,55000);return()=>{live=false;clearTimeout(timeout);window.removeEventListener("keydown",listener,true);window.removeEventListener("blur",end);void invoke("hotkey_capture_set",{active:false}).catch(()=>{});};},[capture,binding,onChange,language,ru]);
+ const start=async()=>{setError("");setBusy(true);try{await invoke("hotkey_capture_set",{active:true});setCapture(true);}catch(e){setError(hotkeyError(e,language));}finally{setBusy(false);}};
+ return <div className="slipi-binding" data-hotkey-capture={capture?"true":undefined}><button className={capture?"slipi-primary":"slipi-secondary"} disabled={busy} onClick={()=>{if(capture){setCapture(false);void invoke("hotkey_capture_set",{active:false}).catch(()=>{});}else void start();}}>{capture?(ru?"Нажмите клавишу · Esc — отмена":"Press shortcut · Esc to cancel"):(binding.label||binding.shortcut||(ru?"Назначить":"Assign"))}</button><button className="slipi-secondary" disabled={busy||capture||!binding.shortcut} aria-label={ru?"Удалить назначение":"Clear shortcut"} onClick={()=>{void onChange({...binding,shortcut:"",label:""}).catch(e=>setError(hotkeyError(e,language)));}}>×</button><button className="slipi-secondary" disabled={busy||capture} title={ru?"По умолчанию":"Restore default"} onClick={()=>{const shortcut=defaults[actions.indexOf(binding.action)];void onChange({...binding,shortcut,label:shortcut.replaceAll("+"," + ")}).catch(e=>setError(hotkeyError(e,language)));}}>↺</button>{error?<small role="alert">{error}</small>:null}</div>;
+}
+export function HotkeySettings({language}:{language:Language}){
+ const [bindings,setBindings]=useState<HotkeyBinding[]>([]),[error,setError]=useState("");const ru=language==="ru";
+ useEffect(()=>{void invoke<HotkeyBinding[]>("hotkey_settings").then(setBindings).catch(e=>setError(hotkeyError(e,language)));void invoke<string[]>("hotkey_status").then(v=>{if(v.length)setError(hotkeyError(v[0],language));}).catch(()=>{});},[language]);
+ const save=async(binding:HotkeyBinding)=>{const next=bindings.map(v=>v.action===binding.action?binding:v);setBindings(await invoke<HotkeyBinding[]>("hotkey_settings_save",{bindings:next}));setError("");};
+ return <section className="slipi-panel slipi-hotkeys"><span className="slipi-kicker">{ru?"УПРАВЛЕНИЕ":"CONTROLS"}</span><h2>{ru?"Горячие клавиши":"Keyboard shortcuts"}</h2><p>{ru?"Работают и при свёрнутом окне. Выберите действие и нажмите клавишу или сочетание с Ctrl, Alt, Shift, Win. Во время назначения действия приостановлены.":"Available with the window minimized. Select an action and press a key, optionally with Ctrl, Alt, Shift or Win. Actions pause during assignment."}</p>{bindings.map(binding=><div className="slipi-setting-line" key={binding.action}><strong>{names[language][actions.indexOf(binding.action)]}</strong><HotkeyCapture binding={binding} language={language} onChange={save}/></div>)}{error?<p role="alert">{error}</p>:null}</section>;
+}
+export function CrosshairHotkey({language}:{language:Language}){
+ const [bindings,setBindings]=useState<HotkeyBinding[]>([]),[error,setError]=useState("");
+ useEffect(()=>{void invoke<HotkeyBinding[]>("hotkey_settings").then(setBindings).catch(e=>setError(hotkeyError(e,language)));},[language]);
+ const binding=bindings.find(v=>v.action==="crosshair");
+ return <div>{binding?<HotkeyCapture binding={binding} language={language} onChange={async next=>setBindings(await invoke<HotkeyBinding[]>("hotkey_settings_save",{bindings:bindings.map(v=>v.action===next.action?next:v)}))}/>:null}{error?<p role="alert">{error}</p>:null}</div>;
+}
