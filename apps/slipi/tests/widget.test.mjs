@@ -72,10 +72,10 @@ test("empty and flat FPS histories keep honest extrema and finite graph coordina
 });
 
 test("widget layouts account for enabled metrics, font size, and editor controls", () => {
-  assert.deepEqual(model.widgetLayout(settings), { width: 534, barHeight: 20, height: 20 });
-  assert.deepEqual(model.widgetLayout({ ...noMetrics, fps: true }), { width: 222, barHeight: 20, height: 20 });
-  assert.deepEqual(model.widgetLayout({ ...settings, fps: false }), { width: 320, barHeight: 20, height: 20 });
-  assert.deepEqual(model.widgetLayout({ ...settings, size: 18 }), { width: 801, barHeight: 26, height: 26 });
+  assert.deepEqual(model.widgetLayout(settings), { width: 444, barHeight: 20, height: 20 });
+  assert.deepEqual(model.widgetLayout({ ...noMetrics, fps: true }), { width: 172, barHeight: 20, height: 20 });
+  assert.deepEqual(model.widgetLayout({ ...settings, fps: false }), { width: 271, barHeight: 20, height: 20 });
+  assert.deepEqual(model.widgetLayout({ ...settings, size: 18 }), { width: 666, barHeight: 26, height: 26 });
   assert.deepEqual(model.widgetLayout(noMetrics), { width: 140, barHeight: 20, height: 20 });
   assert.deepEqual(model.widgetLayout({ ...noMetrics, editing: true, actions: false }), { width: 360, barHeight: 20, height: 74 });
   assert.deepEqual(model.widgetLayout({ ...noMetrics, editing: true }), { width: 360, barHeight: 20, height: 104 });
@@ -88,7 +88,7 @@ test("server rendering represents unavailable telemetry and extrema with NA", ()
   assert.match(html, /aria-label="System readings"/);
   assert.equal((html.match(/NA/g) || []).length, 7);
   assert.equal((html.match(/slipi-strip-metric metric-/g) || []).length, 4);
-  assert.doesNotMatch(html, /<polyline|<span>\d|NA%|NA ms|NaN|Infinity|undefined/);
+  assert.doesNotMatch(html, /<svg|<polyline|<span>\d|NA%|NA ms|NaN|Infinity|undefined/);
   const independent = model.emptyReadings();
   readings.fps = 60;
   assert.equal(independent.fps, null);

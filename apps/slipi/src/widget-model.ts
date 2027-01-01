@@ -5,11 +5,14 @@ export type WidgetConfig = {
 };
 export type WidgetReadings = { fps:number|null; cpu:number|null; gpu:number|null; ram:number|null; ping:number|null };
 export const emptyReadings = ():WidgetReadings => ({fps:null,cpu:null,gpu:null,ram:null,ping:null});
-export const metricWidths = {fps:214,cpu:76,gpu:76,ram:76,ping:84} as const;
+// Initial bounds until the overlay has measured the actual text. Native windows
+// then follow the strip's natural width, including the optional FPS graph.
+export const metricWidths = {fps:164,cpu:56,gpu:56,ram:56,ping:68} as const;
 export const widgetKeys = ["fps","cpu","gpu","ram","ping"] as const;
 export function widgetLayout(settings:WidgetConfig) {
   const unit=settings.size/12;
-  const content=8+widgetKeys.reduce((total,key)=>total+(settings[key]?metricWidths[key]:0),0);
+  const count=widgetKeys.filter(key=>settings[key]).length;
+  const content=8+Math.max(0,count-1)*9+widgetKeys.reduce((total,key)=>total+(settings[key]?metricWidths[key]:0),0);
   const width=Math.ceil(Math.max(settings.editing?360:140,content*unit));
   const barHeight=settings.size+8;
   return {width,barHeight,height:barHeight+(settings.editing?(settings.actions?84:54):0)};

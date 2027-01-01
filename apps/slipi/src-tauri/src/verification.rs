@@ -369,6 +369,12 @@ async fn run(
     );
     crosshair_overlay_set(app.clone(), true, Some(design.clone())).await?;
     delay(2).await;
+    let overlay=app.get_webview_window("crosshair-overlay").ok_or("Crosshair native window was not created")?;
+    let dimensions=overlay.inner_size().map_err(|e|e.to_string())?;
+    let fullscreen=overlay.is_fullscreen().map_err(|e|e.to_string())?;
+    check(results,"crosshair uses small native surface",!fullscreen&&dimensions.width<=512&&dimensions.height<=512&&overlay.is_visible().unwrap_or(false),format!("{}x{} physical pixels; fullscreen={fullscreen}; actual visibility checked",dimensions.width,dimensions.height));
+    let stale=crosshair_overlay_configure(app.clone(),-1,-1,2,2,true,0,design.clone()).await;
+    check(results,"old crosshair readiness cannot resize new overlay",stale.is_err()&&overlay.inner_size().ok()==Some(dimensions),"Superseded generation rejected without native window mutation");
     check(
         results,
         "crosshair overlay shown",

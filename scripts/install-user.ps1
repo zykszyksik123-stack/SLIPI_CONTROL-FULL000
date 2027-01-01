@@ -5,6 +5,11 @@ param(
     [string]$TestRoot
 )
 $ErrorActionPreference='Stop'
+function Get-InstallSha256([string]$File) {
+    $stream=[IO.File]::OpenRead($File);$algorithm=[Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-','') }
+    finally { $algorithm.Dispose();$stream.Dispose() }
+}
 [Console]::OutputEncoding=New-Object Text.UTF8Encoding $false
 $source=[IO.Path]::GetFullPath($Executable)
 if(-not(Test-Path -LiteralPath $source -PathType Leaf) -or [IO.Path]::GetExtension($source) -ine '.exe'){throw 'The application EXE was not found'}
@@ -29,7 +34,7 @@ if($Mode -eq 'Install'){
         $stage=Join-Path $install ('install-'+[guid]::NewGuid()+'.tmp')
         try{
             [IO.File]::Copy($source,$stage,$false)
-            if((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash){throw 'Installed file verification failed'}
+            if((Get-InstallSha256 $stage) -ne (Get-InstallSha256 $source)){throw 'Installed file verification failed'}
             if(Test-Path -LiteralPath $target){[IO.File]::Replace($stage,$target,[NullString]::Value)}else{[IO.File]::Move($stage,$target)}
         }finally{if(Test-Path -LiteralPath $stage){Remove-Item -LiteralPath $stage -Force}}
     }

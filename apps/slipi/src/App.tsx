@@ -6,11 +6,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { checkUpdate, installUpdate, type UpdateInfo } from "./updates";
 import { getPreference, setPreference, numberPreference } from "./preferences";
 import "./slipi-shell.css";
-import { CrosshairParts, type CrosshairDesign } from "./crosshair-render";
+import { type CrosshairDesign } from "./crosshair-render";
+import { CrosshairOverlay } from "./crosshair-overlay";
 import { CrosshairWorkspace } from "./crosshair-workspace";
 import { ClipsWorkspace } from "./clips-workspace";
 import { HotkeySettings } from "./hotkey-settings";
-import { WidgetSettings } from "./widget-settings";
+import { WidgetSettings, PresentMonOfferHost } from "./widget-settings";
 import { WidgetOverlay } from "./widget-overlay";
 import { InstallationSettings } from "./installation-settings";
 import { DeltaLogo } from "./branding";
@@ -206,41 +207,7 @@ function GamesPage({ t, language }: { t: UiText; language: Language }) {
   </div>;
 }
 
-function CrosshairOverlayPage() {
-  const [design, setDesign] = useState<CrosshairDesign | null>(() => {
-    try { return JSON.parse(getPreference("slipi.activeCrosshair") || "null") as CrosshairDesign | null; } catch { return null; }
-  });
-  useEffect(() => {
-    let live = true;
-    let unlisten: (() => void) | undefined;
-    let triggerUnlisten: (() => void) | undefined;
-    const previousHtml = document.documentElement.style.background;
-    const previousBody = document.body.style.background;
-    const root = document.getElementById("root");
-    const previousRoot = root?.style.background ?? "";
-    document.documentElement.style.background = "transparent";
-    document.body.style.background = "transparent";
-    if (root) root.style.background = "transparent";
-    const update = (event: StorageEvent) => {
-      if (event.key !== "slipi.activeCrosshair") return;
-      try { setDesign(event.newValue ? JSON.parse(event.newValue) as CrosshairDesign : null); } catch { setDesign(null); }
-    };
-    window.addEventListener("storage", update);
-    void listen<CrosshairDesign>("crosshair-design-changed", (event) => { if (live) setDesign(event.payload); })
-      .then((dispose) => { if (live) unlisten = dispose; else dispose(); })
-      .catch(() => {});
-    void listen<{trigger:"fire"|"aim";pressed:boolean}>("slipi-crosshair-trigger",event=>window.dispatchEvent(new CustomEvent("slipi-crosshair-trigger",{detail:event.payload}))).then(fn=>{if(live)triggerUnlisten=fn;else fn();}).catch(()=>{});
-    void invoke<CrosshairDesign | null>("crosshair_active").then(value => { if(live && value) setDesign(value); }).catch(()=>{});
-    if (!getPreference("slipi.activeCrosshair")) {
-      void invoke<CrosshairDesign[]>("crosshairs_list").then((items) => {
-        if (items[0]) { setPreference("slipi.activeCrosshair", JSON.stringify(items[0])); setDesign(items[0]); }
-      }).catch(() => {});
-    }
-    return () => { live = false; unlisten?.(); triggerUnlisten?.(); document.documentElement.style.background = previousHtml; document.body.style.background = previousBody; if (root) root.style.background = previousRoot; window.removeEventListener("storage", update); };
-  }, []);
-  if (!design) return <div className="slipi-overlay-root" />;
-  return <div className="slipi-overlay-root" aria-hidden="true"><div className="slipi-overlay-mark"><CrosshairParts design={design} animate /></div></div>;
-}
+const CrosshairOverlayPage=CrosshairOverlay;
 
 function ShellApp() {
   useEffect(()=>{void invoke("update_app_ready").catch(()=>{});},[]);
@@ -280,7 +247,8 @@ function ShellApp() {
   },[language]);
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),7000);return()=>clearTimeout(timer);},[notice]);
   return <div className="slipi-shell">
-    <aside className="slipi-nav"><div className="slipi-brand"><div className="slipi-brand-mark" aria-label="SLIPI CONTROL"><DeltaLogo/></div><div><b>SLIPI</b><small>CONTROL</small></div></div><nav aria-label="SLIPI CONTROL">{tabIds.map((id) => <button key={id} aria-label={t.tabs[id]} aria-current={active === id ? "page" : undefined} onClick={() => setActive(id)}><span className="slipi-nav-icon"><RootIcon id={id} /></span><span className="slipi-nav-label">{t.tabs[id]}</span></button>)}</nav><div className="slipi-nav-foot"><span>SLIPI CONTROL</span><small>v0.5.0 · Gaming Hub</small></div></aside>
+    <PresentMonOfferHost language={language}/>
+    <aside className="slipi-nav"><div className="slipi-brand"><div className="slipi-brand-mark" aria-label="SLIPI CONTROL"><DeltaLogo/></div><div><b>SLIPI</b><small>CONTROL</small></div></div><nav aria-label="SLIPI CONTROL">{tabIds.map((id) => <button key={id} aria-label={t.tabs[id]} aria-current={active === id ? "page" : undefined} onClick={() => setActive(id)}><span className="slipi-nav-icon"><RootIcon id={id} /></span><span className="slipi-nav-label">{t.tabs[id]}</span></button>)}</nav><div className="slipi-nav-foot"><span>SLIPI CONTROL</span><small>v0.5.1 · Gaming Hub</small></div></aside>
     <main className="slipi-main"><header className="slipi-topbar" data-tauri-drag-region><span data-tauri-drag-region>SLIPI CONTROL <i>/</i> {t.tabs[active]}</span><div><button title={t.langShort} aria-label={t.language} onClick={() => changeLanguage(language === "ru" ? "en" : "ru")}>{language === "ru" ? "EN" : "RU"}</button><button title={t.minimize} aria-label={t.minimize} onClick={() => void getCurrentWindow().minimize().catch(error=>setNotice(String(error)))}>—</button><button title={t.maximize} aria-label={t.maximize} onClick={() => void getCurrentWindow().toggleMaximize().catch(error=>setNotice(String(error)))}>□</button><button title={t.close} aria-label={t.close} onClick={() => void getCurrentWindow().close().catch(error=>setNotice(String(error)))}>×</button></div></header>{active === "home" ? <Home onNavigate={setActive} refreshMs={refreshMs} t={t} language={language} activeGame={activeGame} /> : active === "settings" ? <SettingsPage refresh={refreshMs} onRefresh={changeRefresh} t={t} language={language} onLanguage={changeLanguage} /> : active === "games" ? <GamesPage t={t} language={language} /> : active === "crosshair" ? <CrosshairWorkspace language={language} /> : active === "clips" ? <ClipsWorkspace language={language} /> : null}{notice ? <div className="slipi-toast" role="status"><span>{notice}</span><button aria-label={t.close} onClick={()=>setNotice("")}>×</button></div> : null}</main>
   </div>;
 }

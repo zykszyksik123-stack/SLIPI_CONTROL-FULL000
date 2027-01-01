@@ -9,6 +9,7 @@ mod source_updates;
 mod installation;
 mod media;
 mod session;
+mod presentmon;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
@@ -146,6 +147,7 @@ fn main() {
             features::crosshairs_delete,
             features::crosshair_overlay_set,
             features::crosshair_overlay_is_enabled,
+            features::crosshair_overlay_configure,
             features::clips_list,
             features::clips_recent,
             features::clips_library,
@@ -186,9 +188,13 @@ fn main() {
             features::fps_overlay_set,
             features::fps_overlay_is_enabled,
             features::fps_current,
+            presentmon::presentmon_status,
+            presentmon::presentmon_prompt_dismiss,
+            presentmon::presentmon_install,
             features::fps_widget_stats,
             features::fps_widget_settings,
             features::fps_widget_settings_save,
+            features::fps_widget_content_size,
             features::fps_widget_edit_set,
             features::fps_widget_position_save,
             features::fps_widget_action,

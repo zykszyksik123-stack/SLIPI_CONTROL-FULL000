@@ -15,6 +15,7 @@ try {
     $repo='zykszyksik123-stack/SLIPI_CONTROL-FULL000'
     $new=Join-Path $homePath '0.3.3.exe'
     $record=@{name='SLIPI_CONTROL.exe';sha256=(Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash;size=(Get-Item -LiteralPath $new).Length}
+    & { function Get-FileHash { throw 'Unavailable in launcher environment' }; Assert-File $new $record }
     $manifest=@{schema=1;repository=$repo;platform='windows-x64';version='0.3.3';executable=$record;archive=@{name='SLIPI_CONTROL-0.3.3-windows-x64.zip';url="https://github.com/$repo/releases/download/v0.3.3/SLIPI_CONTROL-0.3.3-windows-x64.zip";sha256=('a'*64);size=1}}
     Assert-Manifest $manifest $repo '0.3.3'
     $bad=$manifest.Clone();$bad.repository='foreign/repo';Reject { Assert-Manifest $bad $repo '0.3.3' } 'Foreign repository accepted'

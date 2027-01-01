@@ -24,6 +24,14 @@ function Get-Transaction([string]$InstallRoot,[string]$Id) {
     return $directory
 }
 function Read-Json([string]$File) { return Get-Content -LiteralPath $File -Raw -Encoding UTF8 | ConvertFrom-Json }
+function Get-Sha256([string]$File) {
+    # Use .NET directly: WebView/launcher environments may carry a PSModulePath
+    # that prevents Windows PowerShell from finding Get-FileHash.
+    $stream=[IO.File]::OpenRead($File)
+    $algorithm=[Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-','') }
+    finally { $algorithm.Dispose();$stream.Dispose() }
+}
 function Write-Json([string]$File,$Value) {
     $temporary=$File+'.tmp'
     [IO.File]::WriteAllText($temporary,($Value | ConvertTo-Json -Depth 12 -Compress),(New-Object Text.UTF8Encoding $false))
@@ -62,7 +70,7 @@ function Assert-Manifest($Manifest,[string]$Repo,[string]$Expected) {
     if ($Manifest.executable.name -cne 'SLIPI_CONTROL.exe') { throw 'Invalid executable name' }
 }
 function Assert-File([string]$File,$Record) {
-    if ((Get-Item -LiteralPath $File).Length -ne $Record.size -or (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ine $Record.sha256) { throw 'Downloaded update failed SHA-256 verification' }
+    if ((Get-Item -LiteralPath $File).Length -ne $Record.size -or (Get-Sha256 $File) -ine $Record.sha256) { throw 'Downloaded update failed SHA-256 verification' }
 }
 function Expand-Binary([string]$Zip,[string]$Output,$Manifest) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -92,7 +100,7 @@ function Prepare-Update {
         [IO.File]::WriteAllBytes($zip,(Download-Bytes $release.manifest.archive.url 268435456))
         Assert-File $zip $release.manifest.archive
         Expand-Binary $zip (Join-Path $directory 'new.exe') $release.manifest
-        $original=@{sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash;size=(Get-Item -LiteralPath $exe).Length}
+        $original=@{sha256=(Get-Sha256 $exe);size=(Get-Item -LiteralPath $exe).Length}
         Write-Json (Join-Path $directory 'prepared.json') @{schema=1;root=$installRoot;executable=$exe;parentPid=$ParentPid;currentVersion=$CurrentVersion;repository=$Repository;manifest=$release.manifest;original=$original;arguments=@((ConvertFrom-Json -InputObject $env:SLIPI_UPDATE_ARGS))}
         return @{prepared=$true;transaction=$id;version=$Version}
     } finally { $lock.Dispose() }

@@ -1152,68 +1152,117 @@ pub fn crosshairs_delete(app: AppHandle, id: String) -> Result<Vec<CrosshairDesi
     Ok(designs)
 }
 
-#[tauri::command]
-pub async fn crosshair_overlay_set(
-    app: AppHandle,
-    enabled: bool,
-    design: Option<CrosshairDesign>,
-) -> Result<(), String> {
-    let animation_design=design.clone().or_else(||crosshair_active(app.clone()).ok().flatten());
-    crate::hotkeys::animation_state(enabled,animation_design.as_ref());
-    if let Some(design) = design {
-        write_json(&data_dir(&app)?.join("active-crosshair.json"), &design)?;
-        app.emit("crosshair-design-changed", design)
-            .map_err(|error| error.to_string())?;
-    }
-    if let Some(window) = app.get_webview_window("crosshair-overlay") {
-        if enabled {
-            window.show().map_err(|e| e.to_string())?;
-            window.set_always_on_top(true).map_err(|e| e.to_string())?;
-        } else {
-            // Keep the WebView alive. Destroying and recreating a transparent
-            // WebView2 window on every toggle can leave WebView2 in an invalid
-            // state on Windows (HRESULT 0x8007139F).
-            window.hide().map_err(|e| e.to_string())?;
-        }
-        return Ok(());
-    }
-    if !enabled {
-        return Ok(());
-    }
+static CROSSHAIR_ENABLED: AtomicBool = AtomicBool::new(false);
+static CROSSHAIR_READY: AtomicBool = AtomicBool::new(false);
+static CROSSHAIR_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CROSSHAIR_REQUEST_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CROSSHAIR_WINDOW_LOCK: Mutex<()> = Mutex::new(());
+static CROSSHAIR_LAYOUT: Mutex<CrosshairOverlayViewport> = Mutex::new(CrosshairOverlayViewport { left: -32, top: -32, width: 64, height: 64, enabled: false });
 
-    tauri::async_runtime::spawn_blocking(move || {
-        static WINDOW_LOCK: Mutex<()> = Mutex::new(());
-        let _guard=WINDOW_LOCK.lock().map_err(|_|"Crosshair window state unavailable")?;
-        if let Some(window)=app.get_webview_window("crosshair-overlay") {
-            return window.show().map_err(|e|e.to_string());
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct CrosshairOverlayViewport { left: i32, top: i32, width: u32, height: u32, enabled: bool }
+
+fn clip_crosshair_view(left:i32,top:i32,width:u32,height:u32,monitor_width:u32,monitor_height:u32)->CrosshairOverlayViewport {
+    let min_x=-(i64::from(monitor_width)/2);let min_y=-(i64::from(monitor_height)/2);
+    let max_x=min_x+i64::from(monitor_width);let max_y=min_y+i64::from(monitor_height);
+    let x=i64::from(left).clamp(min_x,max_x-1);let y=i64::from(top).clamp(min_y,max_y-1);
+    let right=(i64::from(left)+i64::from(width)).clamp(x+1,max_x);let bottom=(i64::from(top)+i64::from(height)).clamp(y+1,max_y);
+    CrosshairOverlayViewport{left:x as i32,top:y as i32,width:(right-x)as u32,height:(bottom-y)as u32,enabled:CROSSHAIR_ENABLED.load(Ordering::Acquire)}
+}
+fn place_crosshair(app:&AppHandle,window:&tauri::WebviewWindow,view:CrosshairOverlayViewport)->Result<CrosshairOverlayViewport,String>{
+    use tauri::{PhysicalPosition,PhysicalSize};
+    let monitor=app.primary_monitor().map_err(|e|e.to_string())?.ok_or("No monitor is available")?;
+    let size=monitor.size();let origin=monitor.position();let view=clip_crosshair_view(view.left,view.top,view.width,view.height,size.width.max(1),size.height.max(1));
+    let position=PhysicalPosition::new(origin.x+size.width as i32/2+view.left,origin.y+size.height as i32/2+view.top);
+    let dimensions=PhysicalSize::new(view.width,view.height);
+    if window.is_fullscreen().map_err(|e|e.to_string())?{window.set_fullscreen(false).map_err(|e|e.to_string())?;}
+    if window.inner_size().map_err(|e|e.to_string())?!=dimensions{window.set_size(dimensions).map_err(|e|e.to_string())?;}
+    if window.outer_position().map_err(|e|e.to_string())?!=position{window.set_position(position).map_err(|e|e.to_string())?;}
+    window.set_ignore_cursor_events(true).map_err(|e|e.to_string())?;
+    Ok(view)
+}
+fn publish_crosshair_visibility(app:&AppHandle,window:&tauri::WebviewWindow)->Result<(),String>{
+    let enabled=CROSSHAIR_ENABLED.load(Ordering::Acquire)&&CROSSHAIR_READY.load(Ordering::Acquire);
+    if enabled{window.set_always_on_top(true).map_err(|e|e.to_string())?;window.show().map_err(|e|e.to_string())?;}else{window.hide().map_err(|e|e.to_string())?;}
+    app.emit_to("crosshair-overlay","crosshair-overlay-visible",enabled).map_err(|e|e.to_string())
+}
+fn watch_crosshair_monitor(app:AppHandle){
+    thread::spawn(move||{
+        let mut previous=None;
+        loop{
+            thread::sleep(Duration::from_secs(2));
+            if app.get_webview_window("crosshair-overlay").is_none(){break;}
+            if !CROSSHAIR_ENABLED.load(Ordering::Acquire){continue;}
+            let current=app.primary_monitor().ok().flatten().map(|m|(m.position().x,m.position().y,m.size().width,m.size().height,m.scale_factor().to_bits()));
+            if previous.is_some()&&current!=previous{
+                // Recompile against the new physical monitor bounds/DPI once;
+                // no per-frame IPC, resize calls or topology enumeration.
+                let _=app.emit_to("crosshair-overlay","crosshair-overlay-monitor-changed",());
+            }
+            previous=current;
         }
-        // WebView2 creation needs the UI message pump. Calling build from a worker
-        // lets Tauri dispatch it without blocking a synchronous IPC callback.
-        let window=WebviewWindowBuilder::new(&app,"crosshair-overlay",WebviewUrl::App("index.html?overlay=1".into()))
-            .data_directory(webview_data_dir(&app)).additional_browser_args(BROWSER_ARGS)
-            .title("SLIPI CONTROL Crosshair").decorations(false).transparent(true).shadow(false)
-            .always_on_top(true).skip_taskbar(true).focused(false).resizable(false).fullscreen(true).visible(true)
-            .build().map_err(|e|e.to_string())?;
-        window.set_ignore_cursor_events(true).map_err(|e|e.to_string())
+    });
+}
+
+#[tauri::command]
+pub async fn crosshair_overlay_configure(app:AppHandle,left:i32,top:i32,width:u32,height:u32,ready:bool,generation:u64,design:CrosshairDesign)->Result<CrosshairOverlayViewport,String>{
+    if width==0||height==0||width>2_000_010||height>2_000_010||left.unsigned_abs()>1_000_010||top.unsigned_abs()>1_000_010{return Err("Invalid crosshair viewport".into());}
+    CROSSHAIR_CONFIG_GENERATION.fetch_max(generation,Ordering::AcqRel);
+    tauri::async_runtime::spawn_blocking(move||{
+        let _guard=CROSSHAIR_WINDOW_LOCK.lock().map_err(|_|"Crosshair window state unavailable")?;
+        let current=crosshair_active(app.clone())?;
+        if CROSSHAIR_CONFIG_GENERATION.load(Ordering::Acquire)!=generation||current.as_ref().and_then(|value|serde_json::to_value(value).ok())!=serde_json::to_value(&design).ok(){return Err("crosshair_view_superseded".into());}
+        let window=app.get_webview_window("crosshair-overlay").ok_or("Crosshair window unavailable")?;
+        let view=place_crosshair(&app,&window,CrosshairOverlayViewport{left,top,width,height,enabled:false})?;
+        *CROSSHAIR_LAYOUT.lock().map_err(|_|"Crosshair layout unavailable")?=view;
+        CROSSHAIR_READY.store(ready,Ordering::Release);publish_crosshair_visibility(&app,&window)?;Ok(view)
     }).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
-pub fn crosshair_active(app: AppHandle) -> Result<Option<CrosshairDesign>, String> {
-    let path = data_dir(&app)?.join("active-crosshair.json");
-    if path.exists() {
-        read_json(&path).map(Some)
-    } else {
-        Ok(None)
-    }
+pub async fn crosshair_overlay_set(app:AppHandle,enabled:bool,design:Option<CrosshairDesign>)->Result<(),String>{
+    let generation=CROSSHAIR_REQUEST_GENERATION.fetch_add(1,Ordering::AcqRel)+1;
+    let animation_design=design.clone().or_else(||crosshair_active(app.clone()).ok().flatten());
+    CROSSHAIR_ENABLED.store(enabled,Ordering::Release);
+    crate::hotkeys::animation_state(enabled,animation_design.as_ref());
+    let result=tauri::async_runtime::spawn_blocking(move||{
+        let _guard=CROSSHAIR_WINDOW_LOCK.lock().map_err(|_|"Crosshair window state unavailable")?;
+        if CROSSHAIR_REQUEST_GENERATION.load(Ordering::Acquire)!=generation{return Ok(());}
+        if let Some(design)=design{
+            // Serialize edits with viewport publication: a late old bitmap must
+            // never acknowledge readiness for a more recently selected design.
+            write_json(&data_dir(&app)?.join("active-crosshair.json"),&design)?;
+            CROSSHAIR_READY.store(false,Ordering::Release);
+            if app.get_webview_window("crosshair-overlay").is_some(){app.emit_to("crosshair-overlay","crosshair-design-changed",design).map_err(|e|e.to_string())?;}
+        }
+        if let Some(window)=app.get_webview_window("crosshair-overlay"){
+            let view=*CROSSHAIR_LAYOUT.lock().map_err(|_|"Crosshair layout unavailable")?;place_crosshair(&app,&window,view)?;
+            return publish_crosshair_visibility(&app,&window);
+        }
+        if !CROSSHAIR_ENABLED.load(Ordering::Acquire){return Ok(());}
+        // A fullscreen transparent WebView forces desktop-sized composition on
+        // every animated shot. Start tiny/hidden; the renderer supplies the exact
+        // physical-pixel damage rectangle after preparing its first bitmap.
+        let window=WebviewWindowBuilder::new(&app,"crosshair-overlay",WebviewUrl::App("index.html?overlay=1".into()))
+            .data_directory(webview_data_dir(&app)).additional_browser_args(BROWSER_ARGS)
+            .title("SLIPI CONTROL Crosshair").decorations(false).transparent(true).shadow(false)
+            .always_on_top(true).skip_taskbar(true).focused(false).focusable(false).resizable(false)
+            .inner_size(64.0,64.0).visible(false)
+            .build().map_err(|e|e.to_string())?;
+        window.set_ignore_cursor_events(true).map_err(|e|e.to_string())?;
+        watch_crosshair_monitor(app.clone());Ok(())
+    }).await.map_err(|e|e.to_string())?;
+    if result.is_err(){CROSSHAIR_ENABLED.store(false,Ordering::Release);crate::hotkeys::animation_state(false,None);}
+    result
 }
 
 #[tauri::command]
-pub fn crosshair_overlay_is_enabled(app: AppHandle) -> bool {
-    app.get_webview_window("crosshair-overlay")
-        .and_then(|window| window.is_visible().ok())
-        .unwrap_or(false)
+pub fn crosshair_active(app:AppHandle)->Result<Option<CrosshairDesign>,String>{
+    let path=data_dir(&app)?.join("active-crosshair.json");if path.exists(){read_json(&path).map(Some)}else{Ok(None)}
 }
+#[tauri::command]
+pub fn crosshair_overlay_is_enabled(_app:AppHandle)->bool{CROSSHAIR_ENABLED.load(Ordering::Acquire)}
 
 pub(crate) fn clip_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let legacy = local_app_data()
@@ -1900,13 +1949,14 @@ fn spawn_capture(
     segment_start: Option<&str>,
     source: Option<&ClipCaptureSource>,
 ) -> Result<CaptureSession, String> {
+    let backend = capture_video_backend(&ffmpeg)?;
     let error_log = output.with_extension("ffmpeg.log");
     // Keep an MP4 that is still being muxed out of the visible library. The
     // original frames become visible atomically after FFmpeg closes the file.
     let pending = (!segmented).then(|| output.with_extension("mp4.recording"));
     let stderr = fs::File::create(&error_log)
         .map_err(|error| format!("Cannot create recorder log: {error}"))?;
-    let mut child = capture_command_source(
+    let mut child = capture_command_backend(
         ffmpeg,
         audio_inputs,
         loopback,
@@ -1917,6 +1967,7 @@ fn spawn_capture(
         segment_slots,
         segment_start,
         source,
+        backend,
     )
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -2064,27 +2115,66 @@ fn wasapi_loopback_inner(
     audio_client.start_stream().map_err(|e| e.to_string())?;
     let _ = ready.send(Ok(()));
     let mut samples = VecDeque::with_capacity(64 * 1024);
+    let started = Instant::now();
+    let mut clock = LoopbackClock::default();
+    let silence = [0_u8; 4800 * 2 * 4];
     let result = loop {
         if stop.load(Ordering::Relaxed) {
+            let remaining = clock.idle_frames(started.elapsed(), 0);
+            write_loopback_silence(sink, remaining, &silence)?;
             break Ok(());
         }
-        capture
-            .read_from_device_to_deque(&mut samples)
-            .map_err(|e| e.to_string())?;
-        let (first, second) = samples.as_slices();
-        sink.write_all(first)
-            .and_then(|_| sink.write_all(second))
-            .map_err(|e| format!("FFmpeg audio pipe closed: {e}"))?;
-        samples.clear();
-        if event.wait_for_event(100).is_err() && !stop.load(Ordering::Relaxed) {
-            // A silent output endpoint may not signal WASAPI. Keep the audio
-            // clock moving with 100 ms of silence instead of aborting capture.
-            sink.write_all(&[0_u8; 4800 * 2 * 4])
-                .map_err(|error| format!("FFmpeg audio pipe closed: {error}"))?;
+        // Drain all queued packets before waiting. Reading only one packet per
+        // event can leave a backlog after a scheduler stall.
+        while capture.get_next_packet_size().map_err(|e| e.to_string())?.unwrap_or(0) > 0 {
+            let info = capture.read_from_device_to_deque(&mut samples).map_err(|e| e.to_string())?;
+            let frames = (samples.len() / 8) as u64;
+            let (padding, skipped) = clock.packet(info.index, frames, started.elapsed());
+            write_loopback_silence(sink, padding, &silence)?;
+            samples.drain(..(skipped as usize * 8));
+            let (first, second) = samples.as_slices();
+            sink.write_all(first).and_then(|_| sink.write_all(second))
+                .map_err(|e| format!("FFmpeg audio pipe closed: {e}"))?;
+            samples.clear();
         }
+        // Fill only the missing part of the clock, with a 100 ms grace period
+        // for late packets. A timeout is not an extra 100 ms of audio: writing
+        // it unconditionally used to extend the stream on silent transitions.
+        let missing = clock.idle_frames(started.elapsed(), 4800);
+        write_loopback_silence(sink, missing, &silence)?;
+        let _ = event.wait_for_event(30);
     };
     let _ = audio_client.stop_stream();
     result
+}
+
+#[derive(Default)]
+struct LoopbackClock { sent: u64, origin: Option<(u64, u64)> }
+impl LoopbackClock {
+    fn elapsed_frames(elapsed: Duration) -> u64 { (elapsed.as_nanos() * 48_000 / 1_000_000_000).min(u64::MAX as u128) as u64 }
+    fn packet(&mut self, index: u64, frames: u64, elapsed: Duration) -> (u64, u64) {
+        let (origin_index, origin_frame) = *self.origin.get_or_insert_with(|| (index, Self::elapsed_frames(elapsed).saturating_sub(frames)));
+        let target = if index >= origin_index { origin_frame.saturating_add(index - origin_index) } else {
+            let target = Self::elapsed_frames(elapsed).saturating_sub(frames);
+            self.origin = Some((index, target)); target
+        };
+        let padding = target.saturating_sub(self.sent);
+        let skipped = self.sent.saturating_sub(target).min(frames);
+        self.sent = self.sent.saturating_add(padding).saturating_add(frames - skipped);
+        (padding, skipped)
+    }
+    fn idle_frames(&mut self, elapsed: Duration, grace: u64) -> u64 {
+        let missing = Self::elapsed_frames(elapsed).saturating_sub(grace).saturating_sub(self.sent);
+        self.sent += missing; missing
+    }
+}
+fn write_loopback_silence(sink: &mut impl Write, mut frames: u64, silence: &[u8]) -> Result<(), String> {
+    while frames > 0 {
+        let count = frames.min((silence.len() / 8) as u64);
+        sink.write_all(&silence[..count as usize * 8]).map_err(|e| format!("FFmpeg audio pipe closed: {e}"))?;
+        frames -= count;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2104,9 +2194,30 @@ fn capture_command(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn capture_command_source(
     ffmpeg: PathBuf, audio_inputs: &[String], loopback: bool, fps: &str, bitrate: &str,
     output: &Path, segmented: bool, segment_slots: Option<&str>, segment_start: Option<&str>, source: Option<&ClipCaptureSource>,
+) -> Command {
+    capture_command_backend(ffmpeg, audio_inputs, loopback, fps, bitrate, output, segmented, segment_slots, segment_start, source, CaptureVideoBackend::Gdi)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureVideoBackend { GraphicsCapture, Gdi }
+
+fn capture_video_backend(ffmpeg: &Path) -> Result<CaptureVideoBackend, String> {
+    // A user-supplied older FFmpeg can still record the desktop. The verified
+    // current build includes WGC, which also captures GPU-rendered game windows.
+    let output = hidden_command(ffmpeg).args(["-hide_banner", "-h", "filter=gfxcapture"])
+        .stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let available = String::from_utf8_lossy(&output.stdout).contains("Filter gfxcapture");
+    Ok(if available { CaptureVideoBackend::GraphicsCapture } else { CaptureVideoBackend::Gdi })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_command_backend(
+    ffmpeg: PathBuf, audio_inputs: &[String], loopback: bool, fps: &str, bitrate: &str,
+    output: &Path, segmented: bool, segment_slots: Option<&str>, segment_start: Option<&str>, source: Option<&ClipCaptureSource>, backend: CaptureVideoBackend,
 ) -> Command {
     let mut command = hidden_command(ffmpeg);
     command.args(["-y", "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-stats_period", "0.1"]);
@@ -2114,10 +2225,10 @@ fn capture_command_source(
     // could consume seconds before gdigrab started, making the beginning disappear.
     // Leave thread_queue_size unset: its input/output scope differs across FFmpeg
     // versions, and an incompatible placement prevents every capture from starting.
-    append_capture_video_input(&mut command, fps, source);
+    append_capture_video_input(&mut command, fps, source, backend);
     let mut audio_count = 0usize;
     if loopback {
-        command.args(["-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]);
+        command.args(["-probesize", "32", "-analyzeduration", "1", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]);
         audio_count += 1;
     }
     for device in audio_inputs {
@@ -2130,14 +2241,14 @@ fn capture_command_source(
     if audio_count == 0 {
         command.arg("-an");
     } else if audio_count == 1 {
-        command.args(["-map", "1:a:0", "-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-b:a", "160k"]);
+        command.args(["-map", "1:a:0", "-af", "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0", "-c:a", "aac", "-b:a", "160k"]);
     } else {
         let inputs = (1..=audio_count)
             .map(|index| format!("[{index}:a:0]"))
             .collect::<String>();
         let duration = if loopback { "shortest" } else { "longest" };
         let graph = format!(
-            "{inputs}amix=inputs={audio_count}:duration={duration}:dropout_transition=2,aresample=async=1:first_pts=0[aout]"
+            "{inputs}amix=inputs={audio_count}:duration={duration}:dropout_transition=2,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[aout]"
         );
         command.args([
             "-filter_complex",
@@ -2158,12 +2269,18 @@ fn capture_command_source(
         .arg(bitrate)
         .args([
             "-vf",
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "setpts=PTS-STARTPTS,pad=ceil(iw/2)*2:ceil(ih/2)*2",
             "-pix_fmt",
             "yuv420p",
             "-movflags",
             "+faststart",
         ]);
+    // Live devices can pause during startup, mode changes or scheduler stalls.
+    // MP4's default VFR output preserved multi-second packet gaps (seen in the
+    // user's recording), which Windows Media Player could display as black.
+    // Duplicate the most recent real frame onto a continuous, seekable timeline.
+    command.args(["-fps_mode", "cfr", "-r", fps, "-g"])
+        .arg(fps.parse::<u32>().unwrap_or(60).saturating_mul(2).to_string());
     if segmented {
         command.args(["-force_key_frames", "expr:gte(t,n_forced*5)"]);
         command
@@ -2185,10 +2302,26 @@ fn capture_command_source(
     command
 }
 
-fn append_capture_video_input(command: &mut Command, fps: &str, source: Option<&ClipCaptureSource>) {
+fn append_capture_video_input(command: &mut Command, fps: &str, source: Option<&ClipCaptureSource>, backend: CaptureVideoBackend) {
+    #[cfg(test)]
+    if source.is_some_and(|source| source.id == "test:gapped") {
+        command.args(["-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=64x64:rate={fps}:duration=3,setpts=PTS+if(gte(N\\,15)\\,10/TB\\,0)"));
+        return;
+    }
     #[cfg(test)]
     if source.is_some_and(|source| source.id == "test:synthetic") {
         command.args(["-re", "-f", "lavfi", "-i"]).arg(format!("testsrc2=size=64x64:rate={fps}"));
+        return;
+    }
+    if backend == CaptureVideoBackend::GraphicsCapture {
+        let target = source.filter(|source| source.kind == "window")
+            .and_then(|source| source.id.strip_prefix("window:"))
+            .and_then(|id| usize::from_str_radix(id, 16).ok())
+            .map(|hwnd| format!("hwnd={hwnd}:capture_border=1"))
+            .unwrap_or_else(|| graphics_monitor_target(source));
+        command.args(["-f", "lavfi", "-i"])
+            .arg(format!("gfxcapture={target}:max_framerate={fps}:resize_mode=scale,hwdownload,format=bgra"));
         return;
     }
     command.args(["-f", "gdigrab", "-framerate"]).arg(fps);
@@ -2197,6 +2330,22 @@ fn append_capture_video_input(command: &mut Command, fps: &str, source: Option<&
     }
     let video_source = source.filter(|source| source.kind == "window").and_then(|source| source.id.strip_prefix("window:")).and_then(|id| usize::from_str_radix(id, 16).ok()).map(|handle| format!("hwnd={handle}"));
     command.args(["-i", video_source.as_deref().unwrap_or("desktop")]);
+}
+
+fn graphics_monitor_target(source: Option<&ClipCaptureSource>) -> String {
+    use windows::Win32::{Foundation::POINT, Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST}};
+    let point = source.map(|s| POINT { x: s.x + s.width / 2, y: s.y + s.height / 2 }).unwrap_or(POINT { x: 0, y: 0 });
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let mut target = format!("hmonitor={}", monitor.0 as usize);
+    if let Some(source) = source.filter(|s| s.kind == "region") {
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            target.push_str(&format!(":crop_left={}:crop_top={}:crop_right={}:crop_bottom={}",
+                source.x - info.rcMonitor.left, source.y - info.rcMonitor.top,
+                info.rcMonitor.right - source.x - source.width, info.rcMonitor.bottom - source.y - source.height));
+        }
+    }
+    target
 }
 
 #[tauri::command]
@@ -2615,7 +2764,7 @@ pub fn clips_delete(app: AppHandle, path: String) -> Result<(), String> {
     fs::remove_file(candidate).map_err(|e| e.to_string())
 }
 
-fn presentmon_path() -> Result<PathBuf, String> {
+pub(crate) fn presentmon_path() -> Result<PathBuf, String> {
     let sibling = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name("PresentMon.exe");
@@ -2715,6 +2864,11 @@ fn stop_fps(state:&FpsRuntime){
     if let Ok(mut frames)=state.frames.lock(){frames.clear();}
 }
 
+pub(crate) fn refresh_fps_provider(app:&AppHandle)->Result<(),String>{
+    let settings=fps_widget_settings();
+    if (fps_overlay_is_enabled(app.clone())&&settings.fps)||crate::session::wants_fps(){start_fps(&app.state::<FpsRuntime>())?;}Ok(())
+}
+
 
 static WIDGET_WINDOW_LOCK:Mutex<()>=Mutex::new(());
 
@@ -2785,13 +2939,25 @@ fn normalized_widget(mut settings:FpsWidgetSettings)->FpsWidgetSettings {
     if !["violet","glass","minimal"].contains(&settings.theme.as_str()){settings.theme="violet".into();}
     settings
 }
+struct WidgetMeasurement { settings:FpsWidgetSettings, width:u32, height:u32 }
+static WIDGET_MEASUREMENT:Mutex<Option<WidgetMeasurement>>=Mutex::new(None);
+fn widget_measurement_matches(left:&FpsWidgetSettings,right:&FpsWidgetSettings)->bool {
+    left.size==right.size&&left.fps==right.fps&&left.cpu==right.cpu&&left.gpu==right.gpu&&left.ram==right.ram&&left.ping==right.ping&&left.editing==right.editing&&left.actions==right.actions
+}
+fn widget_base_height(settings:&FpsWidgetSettings)->u32 {settings.size+8+if settings.editing{if settings.actions{84}else{54}}else{0}}
+fn valid_widget_measurement(width:u32,height:u32,current:&FpsWidgetSettings,measured:&FpsWidgetSettings)->bool {
+    widget_measurement_matches(current,measured)&&(20..=4096).contains(&width)&&height==widget_base_height(current)
+}
 fn widget_dimensions(settings:&FpsWidgetSettings)->(u32,u32){
-    let content=8+[(settings.fps,214),(settings.cpu,76),(settings.gpu,76),(settings.ram,76),(settings.ping,84)].into_iter().filter(|(enabled,_)|*enabled).map(|(_,width)|width).sum::<u32>();
+    if let Ok(measurement)=WIDGET_MEASUREMENT.lock(){if let Some(value)=measurement.as_ref().filter(|value|widget_measurement_matches(settings,&value.settings)){return ((value.width as f64*settings.scale).round()as u32,(value.height as f64*settings.scale).round()as u32)}}
+    let widths=[(settings.fps,164),(settings.cpu,56),(settings.gpu,56),(settings.ram,56),(settings.ping,68)];
+    let count=widths.iter().filter(|(enabled,_)|*enabled).count()as u32;
+    let content=8+count.saturating_sub(1)*9+widths.into_iter().filter(|(enabled,_)|*enabled).map(|(_,width)|width).sum::<u32>();
     let width=(content as f64*settings.size as f64/12.0).max(if settings.editing{360.0}else{140.0}).ceil();
-    let height=settings.size+8+if settings.editing{if settings.actions{84}else{54}}else{0};
+    let height=widget_base_height(settings);
     ((width*settings.scale).round()as u32,(height as f64*settings.scale).round()as u32)
 }
-fn place_widget(app:&AppHandle,window:&tauri::WebviewWindow,settings:&FpsWidgetSettings)->Result<(),String>{
+fn place_widget_geometry(app:&AppHandle,window:&tauri::WebviewWindow,settings:&FpsWidgetSettings)->Result<(),String>{
     let (logical_width,logical_height)=widget_dimensions(settings);
     let dpi=window.scale_factor().unwrap_or(1.0);
     let (desired_width,desired_height)=((logical_width as f64*dpi).round()as u32,(logical_height as f64*dpi).round()as u32);
@@ -2801,15 +2967,34 @@ fn place_widget(app:&AppHandle,window:&tauri::WebviewWindow,settings:&FpsWidgetS
     }).or(monitors.first()).ok_or("No monitor is available")?;
     let bounds=monitor.size();let origin=monitor.position();
     let (width,height)=(desired_width.min(bounds.width),desired_height.min(bounds.height));
-    window.set_size(tauri::PhysicalSize::new(width,height)).map_err(|e|e.to_string())?;
+    let size=tauri::PhysicalSize::new(width,height);
+    if window.inner_size().ok()!=Some(size){window.set_size(size).map_err(|e|e.to_string())?;}
     let x=settings.x.unwrap_or_else(||origin.x+match settings.position%3{0=>12,1=>(bounds.width as i32-width as i32)/2,_=>bounds.width as i32-width as i32-12});
     let y=settings.y.unwrap_or_else(||origin.y+if settings.position<3{12}else{bounds.height as i32-height as i32-12});
     let max_x=origin.x+(bounds.width.saturating_sub(width))as i32;let max_y=origin.y+(bounds.height.saturating_sub(height))as i32;
-    window.set_position(PhysicalPosition::new(x.clamp(origin.x,max_x),y.clamp(origin.y,max_y))).map_err(|e|e.to_string())?;
+    let position=PhysicalPosition::new(x.clamp(origin.x,max_x),y.clamp(origin.y,max_y));
+    if window.outer_position().ok()!=Some(position){window.set_position(position).map_err(|e|e.to_string())?;}
+    Ok(())
+}
+fn place_widget(app:&AppHandle,window:&tauri::WebviewWindow,settings:&FpsWidgetSettings)->Result<(),String>{
+    place_widget_geometry(app,window,settings)?;
     window.set_ignore_cursor_events(!settings.editing).map_err(|e|e.to_string())?;
     window.set_always_on_top(true).map_err(|e|e.to_string())?;
     app.emit("slipi-widget-settings",settings).map_err(|e|e.to_string())?;
     Ok(())
+}
+#[tauri::command]
+pub async fn fps_widget_content_size(app:AppHandle,width:u32,height:u32,settings:FpsWidgetSettings)->Result<(),String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let _guard=WIDGET_WINDOW_LOCK.lock().map_err(|_|"Widget state unavailable")?;
+        let current=fps_widget_settings();
+        // Reject obsolete React measurements and unbounded window dimensions.
+        // Width is intrinsic, before CSS scale; height is native-owned.
+        if !valid_widget_measurement(width,height,&current,&settings){return Ok(())}
+        *WIDGET_MEASUREMENT.lock().map_err(|_|"Widget measurement unavailable")?=Some(WidgetMeasurement{settings:current.clone(),width:width.max(if current.editing{360}else{20}),height});
+        if let Some(window)=app.get_webview_window("fps-overlay"){place_widget_geometry(&app,&window,&current)?;}
+        Ok(())
+    }).await.map_err(|e|e.to_string())?
 }
 // Caller owns WIDGET_WINDOW_LOCK. Reuse the hidden webview so toggling never
 // races a close/create cycle, and play mode is always click-through.
@@ -2843,6 +3028,7 @@ fn widget_render_locked(app:&AppHandle,settings:&FpsWidgetSettings)->Result<(),S
     // an obsolete SHOW after that newer intent has already been received.
     WIDGET_REQUESTS.publish_show(settings,||{
         window.show().map_err(|e|e.to_string())?;
+        if settings.fps{crate::presentmon::offer_if_needed(app);}
         app.emit("slipi-widget-visible",true).map_err(|e|e.to_string())
     })
 }
@@ -3033,6 +3219,17 @@ fn chrono_stamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn widget_measurements_reject_stale_settings_and_unbounded_sizes() {
+        let current=FpsWidgetSettings::default();
+        assert!(valid_widget_measurement(338,20,&current,&current));
+        for (width,height) in [(0,20),(19,20),(4097,20),(338,0),(338,21)]{assert!(!valid_widget_measurement(width,height,&current,&current));}
+        let mut changed=current.clone();changed.fps=false;assert!(!valid_widget_measurement(338,20,&changed,&current));
+        changed=current.clone();changed.size=24;assert!(!valid_widget_measurement(338,20,&changed,&current));
+        changed=current.clone();changed.editing=true;assert!(!valid_widget_measurement(338,20,&changed,&current));
+        assert!(valid_widget_measurement(360,104,&changed,&changed));
+        changed.alpha=100;changed.position=5;changed.scale=2.0;assert!(valid_widget_measurement(360,104,&changed,&changed));
+    }
     #[test]
     fn capture_region_must_fit_one_monitor_and_uses_physical_offsets() {
         let screen=ClipCaptureSource{id:"screen:-1920,0".into(),title:"Left".into(),kind:"screen".into(),x:-1920,y:0,width:1920,height:1080};
@@ -3338,9 +3535,97 @@ mod tests {
             .collect();
         assert!(
             args.iter()
-                .any(|arg| arg == "pad=ceil(iw/2)*2:ceil(ih/2)*2")
+                .any(|arg| arg == "setpts=PTS-STARTPTS,pad=ceil(iw/2)*2:ceil(ih/2)*2")
         );
         assert!(args.iter().any(|arg| arg == "expr:gte(t,n_forced*5)"));
         assert!(args.iter().any(|arg| arg == "-an"));
+        assert!(args.windows(2).any(|pair| pair == ["-fps_mode", "cfr"]));
+        assert!(args.windows(2).any(|pair| pair == ["-r", "60"]));
+        assert!(args.windows(2).any(|pair| pair == ["-g", "120"]));
+    }
+
+    #[test]
+    fn loopback_clock_silence_and_late_packets_do_not_duplicate_audio_time() {
+        let mut clock = LoopbackClock::default();
+        assert_eq!(clock.packet(0, 480, Duration::from_millis(10)), (0, 0));
+        assert_eq!(clock.idle_frames(Duration::from_millis(110), 4800), 0);
+        assert_eq!(clock.idle_frames(Duration::from_millis(210), 4800), 4800);
+        // An actual packet for time already covered by fallback silence is skipped.
+        assert_eq!(clock.packet(480, 480, Duration::from_millis(210)), (0, 480));
+        assert_eq!(clock.packet(5280, 480, Duration::from_millis(220)), (0, 0));
+        assert_eq!(clock.idle_frames(Duration::from_millis(220), 0), 4800);
+        assert_eq!(clock.sent, 10_560);
+        assert_eq!(clock.idle_frames(Duration::from_millis(220), 0), 0);
+    }
+
+    #[test]
+    fn graphics_window_capture_uses_hwnd_and_downloads_compatible_pixels() {
+        let source = ClipCaptureSource { id: "window:123abc".into(), title: "Game".into(), kind: "window".into(), x: 0, y: 0, width: 641, height: 479 };
+        let command = capture_command_backend(PathBuf::from("ffmpeg.exe"), &[], false, "60", "12M", Path::new("clip.mp4"), false, None, None, Some(&source), CaptureVideoBackend::GraphicsCapture);
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "gfxcapture=hwnd=1194684:capture_border=1:max_framerate=60:resize_mode=scale,hwdownload,format=bgra"));
+        assert!(!args.iter().any(|a| a == "gdigrab"));
+    }
+
+    #[test]
+    #[ignore = "Set SLIPI_FFMPEG_TEST_BIN; real MP4 regression for a ten-second capture stall"]
+    fn live_capture_gap_is_encoded_as_continuous_cfr_frames() {
+        let ffmpeg = PathBuf::from(std::env::var_os("SLIPI_FFMPEG_TEST_BIN").expect("SLIPI_FFMPEG_TEST_BIN"));
+        let root = std::env::temp_dir().join(format!("slipi-capture-gap-{}", chrono_stamp()));
+        fs::create_dir_all(&root).unwrap();
+        let source = ClipCaptureSource { id: "test:gapped".into(), title: "Synthetic ten-second stall".into(), kind: "test".into(), x: 0, y: 0, width: 64, height: 64 };
+        let output = root.join("continuous.mp4");
+        let command = capture_command_source(ffmpeg.clone(), &[], false, "30", "4M", &output, false, None, None, Some(&source));
+        let (status, detail) = run_media_command(command, &root.join("encode.log"), Duration::from_secs(30)).unwrap();
+        assert!(status.success(), "{detail}");
+        let mut decode = hidden_command(&ffmpeg);
+        decode.args(["-hide_banner", "-i"]).arg(&output).args(["-vf", "showinfo", "-an", "-f", "null", "-"]);
+        let (status, detail) = run_media_command(decode, &root.join("decode.log"), Duration::from_secs(30)).unwrap();
+        assert!(status.success(), "{detail}");
+        let timestamps: Vec<f64> = detail.lines().filter_map(|line| line.split("pts_time:").nth(1)?.split_whitespace().next()?.parse().ok()).collect();
+        assert!(timestamps.len() >= 380, "Expected real duplicated frames across the stall, got {}", timestamps.len());
+        assert_eq!(timestamps.first(), Some(&0.0));
+        assert!(timestamps.windows(2).all(|p| p[1] - p[0] > 0.0 && p[1] - p[0] < 0.034), "A live-device gap leaked into MP4 timestamps");
+        assert!(parse_media_duration(&detail).is_some_and(|n| (12.9..13.1).contains(&n)), "{detail}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Set SLIPI_FFMPEG_TEST_BIN; real PCM pipe startup/EOF test without audio hardware"]
+    fn system_audio_pipe_starts_video_promptly_and_ends_on_pcm_eof() {
+        let ffmpeg = PathBuf::from(std::env::var_os("SLIPI_FFMPEG_TEST_BIN").expect("SLIPI_FFMPEG_TEST_BIN"));
+        let root = std::env::temp_dir().join(format!("slipi-audio-pipe-{}", chrono_stamp()));
+        fs::create_dir_all(&root).unwrap();
+        let output = root.join("audio.mp4");
+        let source = ClipCaptureSource { id: "test:synthetic".into(), title: "Synthetic".into(), kind: "test".into(), x: 0, y: 0, width: 64, height: 64 };
+        let mut command = capture_command_source(ffmpeg.clone(), &[], true, "30", "4M", &output, false, None, None, Some(&source));
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped())
+            .stderr(Stdio::from(fs::File::create(root.join("encode.log")).unwrap())).spawn().unwrap();
+        let mut pcm = child.stdin.take().unwrap();
+        let progress = child.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let reader = thread::spawn(move || {
+            let mut sender=Some(sender);
+            for line in BufReader::new(progress).lines().map_while(Result::ok) {
+                if line.strip_prefix("frame=").and_then(|v|v.trim().parse::<u64>().ok()).is_some_and(|n|n>0) {
+                    if let Some(sender)=sender.take(){let _=sender.send(());}
+                }
+            }
+        });
+        let writer = thread::spawn(move || {
+            for _ in 0..60 { pcm.write_all(&[0_u8; 960 * 8]).unwrap(); thread::sleep(Duration::from_millis(20)); }
+        });
+        let first = receiver.recv_timeout(Duration::from_secs(3));
+        writer.join().unwrap();
+        let status=wait_media_process(&mut child,Duration::from_secs(10)).unwrap();reader.join().unwrap();
+        assert!(first.is_ok(),"Video did not start during the 1.2-second PCM stream: {}",capture_error(&root.join("encode.log")));
+        assert!(status.success(),"{}",capture_error(&root.join("encode.log")));
+        let mut decode=hidden_command(ffmpeg);
+        decode.args(["-hide_banner","-i"]).arg(output).args(["-f","null","-"]);
+        let (status,detail)=run_media_command(decode,&root.join("decode.log"),Duration::from_secs(12)).unwrap();
+        assert!(status.success(),"{detail}");
+        assert!(detail.contains("Audio: aac"),"{detail}");
+        assert!(parse_media_duration(&detail).is_some_and(|n|(1.0..1.6).contains(&n)),"PCM EOF must stop video promptly: {detail}");
+        fs::remove_dir_all(root).unwrap();
     }
 }

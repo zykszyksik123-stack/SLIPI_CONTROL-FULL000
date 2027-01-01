@@ -5,13 +5,14 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../apps/sl
 const catalog=JSON.parse(fs.readFileSync(path.join(root,'src-tauri/crosshair-catalog.json'),'utf8')).map((row,i)=>({id:'builtin:'+i,name:row.name,category:row.category,builtIn:true,favorite:false,legacy:{spec:row.spec},kind:'cross',color:'#ffffff',size:16,thickness:2,gap:3,dot:false,pixels:[]}));
 const browser=await chromium.launch({channel:'msedge',headless:true,args:['--disable-gpu','--disable-gpu-sandbox','--in-process-gpu']});
 const errors=[],checks=[];const page=await browser.newPage({viewport:{width:1440,height:960}});let diagnosticPage=page;
-async function preparePage(page,{widgetEnabled=false}={}){
+async function preparePage(page,{widgetEnabled=false,presentmonAvailable=true}={}){
  page.on('pageerror',e=>errors.push(e.message));page.on('console',e=>{if(e.type()==='error')errors.push(e.text());});
  await page.route('https://slipi.test/**',async route=>{const name=path.resolve(root,'dist','.'+new URL(route.request().url()).pathname.replace(/\/$/,'/index.html'));if(!name.startsWith(path.join(root,'dist')+path.sep)){await route.abort();return;}await route.fulfill({path:name,contentType:name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':name.endsWith('.svg')?'image/svg+xml':'text/html'});});
- await page.addInitScript(({catalog,widgetEnabled})=>{
+ await page.addInitScript(({catalog,widgetEnabled,presentmonAvailable})=>{
   const callbacks=new Map(),listeners=new Map();let id=0;
   const state=window.__hubTest={catalog,saved:[],active:catalog.find(v=>v.name.includes('Simple-Ring'))||catalog[0],overlay:false,widget:widgetEnabled,record:false,replay:false,capturing:false,previewCalls:0,maxPreview:0,previewActive:0,opens:[],calls:[],requests:[],
    widgetSettings:{cpu:true,gpu:true,ram:true,ping:true,fps:true,size:12,alpha:180,position:0,scale:1,x:null,y:null,pinned:true,editing:false,theme:'violet',actions:true},
+   presentmon:{available:presentmonAvailable,prompted:false},failPresentmonInstall:false,
    hotkeys:['record','replay','crosshair','widget','widgetEdit','main'].map((action,i)=>({action,shortcut:['Ctrl+Shift+F8','Ctrl+Shift+F9','Ctrl+Shift+F10','Ctrl+Shift+F11','Ctrl+Shift+F12','Ctrl+Shift+Home'][i],label:''})),
    settings:{fps:30,bitrateMbps:8,replaySeconds:15,folder:'C:\\SLIPI QA clips'},audio:{systemEnabled:true,microphoneEnabled:false,systemDevice:'',microphoneDevice:''},capture:{sourceId:'screen:primary',minimizeOnRecord:true},
    media:Array.from({length:1000},(_,i)=>({name:`Clip ${String(i).padStart(4,'0')}${i%4===0?'.png':'.mp4'}`,path:`C:\\SLIPI QA clips\\clip${i}${i%4===0?'.png':'.mp4'}`,mediaType:i%4===0?'photo':'video',favorite:false,tags:[],bytes:1024*1024,modifiedUnix:1800000000-i}))};
@@ -32,7 +33,10 @@ async function preparePage(page,{widgetEnabled=false}={}){
    if(command==='hotkey_settings')return state.hotkeys;if(command==='hotkey_capture_set'){state.capturing=args.active;return null;}
    if(command==='hotkey_settings_save'){const values=args.bindings.map(v=>v.shortcut).filter(Boolean);if(new Set(values).size!==values.length)throw Error('hotkey_conflict:record');state.hotkeys=args.bindings;return state.hotkeys;}
    if(command==='fps_widget_settings')return state.widgetSettings;if(command==='fps_overlay_is_enabled')return state.widget;
-   if(command==='fps_overlay_set'){state.widget=args.enabled;emit('slipi-widget-visible',state.widget);return null;}
+   if(command==='fps_overlay_set'){state.widget=args.enabled;emit('slipi-widget-visible',state.widget);if(state.widget&&!state.presentmon.available&&!state.presentmon.prompted)emit('slipi-presentmon-offer',null);return null;}
+   if(command==='presentmon_status')return state.presentmon;
+   if(command==='presentmon_prompt_dismiss'){state.presentmon.prompted=true;return null;}
+   if(command==='presentmon_install'){if(state.failPresentmonInstall)throw Error('offline test');state.presentmon={available:true,prompted:true};return state.presentmon;}
    if(command==='fps_widget_settings_save'){state.widgetSettings=args.settings;emit('slipi-widget-settings',state.widgetSettings);return state.widgetSettings;}
    if(command==='fps_widget_edit_set'){state.widgetSettings.editing=args.enabled;state.widget=true;emit('slipi-widget-settings',state.widgetSettings);return state.widgetSettings;}
    if(command==='installation_status')return {installed:false,portableProfile:true,executable:'C:\\QA\\SLIPI CONTROL.exe'};
@@ -57,7 +61,7 @@ const matched=state.media.filter(v=>v.name.toLowerCase().includes((args.query||'
    if(command==='clips_open'){state.opens.push(args.path);return null;}if(command==='clips_audio_devices')return ['QA mic'];
    return null;
   }};
- },{catalog,widgetEnabled});
+ },{catalog,widgetEnabled,presentmonAvailable});
 }
 async function waitForWidgetTelemetry(scope){
  for(const value of ['131','23%','81%','50%','12 ms'])await scope.getByText(value,{exact:true}).first().waitFor({state:'visible'});
@@ -108,8 +112,10 @@ await page.locator('.clips-media-card').first().getByRole('button',{name:/Отк
  // Open App's real overlay entry point; IPC remains the same deterministic mock.
  const overlayPage=await browser.newPage({viewport:{width:640,height:160}});diagnosticPage=overlayPage;await preparePage(overlayPage,{widgetEnabled:true});await overlayPage.goto('https://slipi.test/?fps=1');
  const overlay=overlayPage.locator('.slipi-game-widget');await waitForWidgetTelemetry(overlay);
- const normalBox=await assertWidgetFits(overlayPage);assert.equal(normalBox.width,534);assert.equal(normalBox.height,20);assert.equal(await overlayPage.locator('nav,.slipi-widget-editor,.slipi-widget-actions').count(),0);assert.equal(await overlay.getByRole('button').count(),0);
- assert.equal(await overlay.locator('.slipi-fps-extrema').textContent(),'↓131↑131');checks.push('real ?fps overlay: 534×20 readout strip, FPS min/max/history, no normal-mode editor');
+ const normalBox=await assertWidgetFits(overlayPage);assert.ok(normalBox.width<400,`compact live strip width ${normalBox.width}`);assert.equal(normalBox.height,20);assert.equal(await overlayPage.locator('nav,.slipi-widget-editor,.slipi-widget-actions').count(),0);assert.equal(await overlay.getByRole('button').count(),0);
+ const metricGaps=await overlay.locator('.slipi-telemetry-strip').evaluate(el=>Array.from(el.children).slice(1).map((child,i)=>child.getBoundingClientRect().left-el.children[i].getBoundingClientRect().right));assert.ok(metricGaps.every(gap=>gap>=8&&gap<=10),`metric gaps ${metricGaps}`);
+ await overlayPage.waitForFunction(()=>window.__hubTest.requests.some(r=>r.command==='fps_widget_content_size'));
+ assert.equal(await overlay.locator('.slipi-fps-extrema').textContent(),'↓131↑131');checks.push('real ?fps overlay: intrinsic width below 400px, 9px metric gaps, measured native size, FPS min/max/history, no normal-mode editor');
  if(shots)await overlay.screenshot({path:path.join(shots,'widget-overlay.png')});
  await overlayPage.evaluate(()=>{const state=window.__hubTest;state.widgetSettings={...state.widgetSettings,cpu:false,gpu:false,ram:false,ping:false,size:16,scale:1.3,editing:true,pinned:false,theme:'glass'};state.emit('slipi-widget-settings',state.widgetSettings);});
  await overlayPage.locator('.slipi-widget-editor').waitFor();assert.equal(await overlay.locator('.slipi-strip-metric').count(),0);assert.equal(await overlay.evaluate(el=>el.classList.contains('theme-glass')),true);await assertWidgetFits(overlayPage);
@@ -125,6 +131,18 @@ await page.locator('.clips-media-card').first().getByRole('button',{name:/Отк
  await overlayPage.setViewportSize({width:320,height:90});await overlayPage.waitForFunction(()=>{const el=document.querySelector('.slipi-game-widget'),box=el?.getBoundingClientRect();return el?.style.fontSize==='24px'&&box.width<=innerWidth+1&&box.height<=innerHeight+1;});await assertWidgetFits(overlayPage);await waitForWidgetTelemetry(overlay);
  if(shots)await overlay.screenshot({path:path.join(shots,'widget-overlay-clamped.png')});
  await overlayPage.setViewportSize({width:320,height:30});await overlayPage.waitForFunction(()=>document.querySelector('.slipi-game-widget').getBoundingClientRect().height<=innerHeight+1);await assertWidgetFits(overlayPage);checks.push('maximum 24px/2.5× overlay fits width- and height-clamped small viewports');
+ // First-use offers are owned by the main shell, independent of the active tab.
+ const setupPage=await browser.newPage();diagnosticPage=setupPage;await preparePage(setupPage,{presentmonAvailable:false});await setupPage.goto('https://slipi.test/');
+ assert.equal(await setupPage.getByRole('dialog').count(),0);
+ await setupPage.locator('.slipi-nav nav').getByRole('button',{name:'Игры',exact:true}).click();const setupWidget=setupPage.locator('.slipi-widget-settings');await setupWidget.getByRole('button',{name:'Включить',exact:true}).click();
+ const offer=setupPage.getByRole('dialog',{name:'Показывать FPS в оверлее?',exact:true});await offer.waitFor();assert.equal(await setupPage.evaluate(()=>window.__hubTest.widget),true);assert.equal(await setupPage.evaluate(()=>window.__hubTest.calls.filter(c=>c==='presentmon_install').length),0);
+ await setupPage.keyboard.press('Tab');assert.equal(await setupPage.evaluate(()=>document.activeElement.textContent),'Позже');await setupPage.keyboard.press('Shift+Tab');assert.equal(await setupPage.evaluate(()=>document.activeElement.textContent),'Скачать PresentMon');await setupPage.keyboard.press('Tab');assert.equal(await setupPage.evaluate(()=>document.activeElement.textContent),'Позже');
+ await offer.getByRole('button',{name:'Позже',exact:true}).click();await offer.waitFor({state:'hidden'});assert.equal(await setupPage.evaluate(()=>window.__hubTest.presentmon.prompted),true);assert.equal(await setupPage.evaluate(()=>window.__hubTest.widget),true);
+ await setupWidget.getByRole('button',{name:'Выключить',exact:true}).click();await setupWidget.getByRole('button',{name:'Включить',exact:true}).click();assert.equal(await setupPage.getByRole('dialog').count(),0);
+ await setupWidget.getByRole('button',{name:'Настроить FPS / скачать PresentMon',exact:true}).click();await offer.waitFor();await setupPage.evaluate(()=>window.__hubTest.failPresentmonInstall=true);await offer.getByRole('button',{name:'Скачать PresentMon',exact:true}).click();await offer.getByRole('alert').filter({hasText:'offline test'}).waitFor();assert.equal(await setupPage.evaluate(()=>window.__hubTest.presentmon.available),false);
+ await setupPage.evaluate(()=>window.__hubTest.failPresentmonInstall=false);await offer.getByRole('button',{name:'Скачать PresentMon',exact:true}).click();const installed=setupPage.getByRole('dialog',{name:'PresentMon установлен',exact:true});await installed.waitFor();await installed.getByRole('button',{name:'Готово',exact:true}).click();await installed.waitFor({state:'hidden'});await setupWidget.getByRole('button',{name:'PresentMon установлен',exact:true}).waitFor();
+ checks.push('first widget enable offers PresentMon without downloading; Later preserves overlay and is remembered; manual setup retries failed download and reports installation');
+ await setupPage.reload();await setupPage.getByText('Система подключена',{exact:true}).first().waitFor();await setupPage.evaluate(()=>{const modal=document.createElement('section');modal.id='fake-update';modal.setAttribute('role','dialog');modal.textContent='Updating';document.body.append(modal);const s=window.__hubTest;s.widget=true;s.emit('slipi-presentmon-offer',null);});await setupPage.waitForTimeout(100);assert.equal(await setupPage.locator('[data-presentmon-offer]').count(),0);await setupPage.keyboard.press('Escape');assert.equal(await setupPage.evaluate(()=>window.__hubTest.presentmon.prompted),false);await setupPage.evaluate(()=>document.querySelector('#fake-update').remove());await setupPage.getByRole('dialog',{name:'Показывать FPS в оверлее?',exact:true}).waitFor();await setupPage.keyboard.press('Escape');await setupPage.getByRole('dialog').waitFor({state:'hidden'});assert.equal(await setupPage.evaluate(()=>window.__hubTest.widget),true);checks.push('hotkey/profile offer from Home waits for existing modal; focus trap and Escape keep overlay enabled');
  assert.deepEqual(errors,[]);checks.push('no page or console errors');console.log(JSON.stringify({passed:true,checks,previewCalls:await page.evaluate(()=>window.__hubTest.previewCalls),maxPreview:await page.evaluate(()=>window.__hubTest.maxPreview)},null,2));
 }catch(error){console.error(JSON.stringify({errors,body:await diagnosticPage.locator('body').innerText(),calls:await diagnosticPage.evaluate(()=>window.__hubTest?.calls)},null,2));throw error;}finally{await browser.close();}
 
