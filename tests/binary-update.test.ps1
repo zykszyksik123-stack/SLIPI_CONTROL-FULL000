@@ -29,6 +29,19 @@ try {
     Reject { Expand-Binary $badZip (Join-Path $homePath 'bad.exe') $manifest } 'Unsafe archive accepted'
     $corrupt=@{size=$record.size;sha256=('f'*64)};Reject { Assert-File $new $corrupt } 'Corrupt hash accepted'
     $quoted=Quote-Argument 'C:\folder with spaces\';Assert ($quoted -eq '"C:\folder with spaces\\"') 'Trailing slash argument quoting failed'
+    # Exercise the same CLI boundary as CI: dot-sourcing the worker must not reset the supplied version.
+    $packageVersion=(Read-Json (Join-Path $PSScriptRoot '..\apps\slipi\package.json')).version
+    $packageDirectory=Join-Path $homePath 'release package'
+    & node (Join-Path $PSScriptRoot '..\scripts\windows-release.mjs') --exe $new --out $packageDirectory --version $packageVersion
+    Assert ($LASTEXITCODE -eq 0) 'Windows package creation failed'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'validate-windows-package.ps1') -Directory $packageDirectory -Version $packageVersion
+    Assert ($LASTEXITCODE -eq 0) 'Windows package CLI validation failed'
+    try {
+        $ErrorActionPreference='Continue'
+        $wrongVersionOutput=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'validate-windows-package.ps1') -Directory $packageDirectory -Version '999999.999999.999999' 2>&1
+        $wrongVersionExit=$LASTEXITCODE
+    } finally { $ErrorActionPreference='Stop' }
+    Assert ($wrongVersionExit -ne 0 -and ($wrongVersionOutput -join "`n") -match 'Invalid Windows manifest') 'Windows package CLI did not reject a mismatched version correctly'
     foreach ($scenario in @('success','launch-failure','late-edit','cancel')) {
         $Root=Join-Path $homePath $scenario;[IO.Directory]::CreateDirectory($Root) | Out-Null
         $exe=Join-Path $Root 'SLIPI_CONTROL.exe';[IO.File]::Copy((Join-Path $homePath '0.3.2.exe'),$exe)
@@ -58,5 +71,5 @@ try {
         }
         Assert ((Get-Content -LiteralPath (Join-Path $Root 'settings.json') -Raw) -eq 'keep user settings') 'User settings changed'
     }
-    Write-Output 'Windows updater: manifest/URL/hash/ZIP validation, quoting, real EXE replacement and readiness, rollback/reopen, late edits, cancellation and user settings: OK'
+    Write-Output 'Windows updater: manifest/URL/hash/ZIP validation, package CLI version validation, quoting, real EXE replacement and readiness, rollback/reopen, late edits, cancellation and user settings: OK'
 } finally { Remove-Item -LiteralPath $homePath -Recurse -Force }

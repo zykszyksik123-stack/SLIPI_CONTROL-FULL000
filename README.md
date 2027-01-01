@@ -1,12 +1,12 @@
-# SLIPI CONTROL 0.3.3
+# SLIPI CONTROL 0.3.4
 
 Gaming Hub для Windows 10/11 x64. Исходники React/TypeScript/Tauri/Rust хранятся в GitHub; GitHub Actions собирает готовый EXE и публикует его в Releases и Artifacts.
 
 ## Скачать и открыть готовое приложение
 
 1. Откройте [Releases](https://github.com/zykszyksik123-stack/SLIPI_CONTROL-FULL000/releases/latest).
-2. В Assets скачайте **SLIPI_CONTROL-0.3.3-windows-x64.zip** и полностью распакуйте в доступную для записи папку.
-3. Запустите **SLIPI_CONTROL.exe**. Альтернативно можно скачать отдельный **SLIPI_CONTROL-0.3.3-windows-x64.exe**.
+2. В Assets скачайте **SLIPI_CONTROL-0.3.4-windows-x64.zip** и полностью распакуйте в доступную для записи папку.
+3. Запустите **SLIPI_CONTROL.exe**. Альтернативно можно скачать отдельный **SLIPI_CONTROL-0.3.4-windows-x64.exe**.
 
 Node.js, Rust и Visual Studio пользователю готового приложения не нужны. Требуется установленный Microsoft Edge WebView2 Runtime (обычно уже присутствует в Windows 10/11). Приложение не имеет цифровой подписи. Настройки, профили, прицелы и клипы используют прежние пользовательские каталоги.
 
@@ -65,7 +65,7 @@ EXE в архив не включён. При запуске он создаёт
 
 При ошибке подготовки приложение остаётся открытым. При ошибке запуска обновлятор восстанавливает предыдущий EXE и пытается открыть его снова. Данные пользователя не заменяются. Резервная копия и статус находятся рядом с EXE в **.slipi-binary-updates/<идентификатор>**. Для обновления папка приложения должна быть доступна для записи. Источником доверия остаются этот GitHub-репозиторий и HTTPS; контрольные суммы проверяют целостность.
 
-Сценарии START_SLIPI.cmd, UPDATE_SLIPI.cmd и source-update.mjs сохраняются для разработки и совместимости прежних ZIP. Кнопка в версии 0.3.3 и новее устанавливает готовый EXE даже при запуске локальной сборки.
+Сценарии START_SLIPI.cmd, UPDATE_SLIPI.cmd и source-update.mjs сохраняются для разработки и совместимости прежних ZIP. Кнопка в версии 0.3.4 и новее устанавливает готовый EXE даже при запуске локальной сборки.
 
 ### Выпуск новой версии автором
 
@@ -73,16 +73,16 @@ Workflow **.github/workflows/source-release.yml** проверяет frontend, n
 
 1. Загрузите проект в zykszyksik123-stack/SLIPI_CONTROL-FULL000. Для другого репозитория сначала измените update-config.json. Уже установленные клиенты не переключаются на другой репозиторий автоматически.
 2. Увеличьте версию одинаково в Cargo.toml, apps/slipi/package.json, корневых полях apps/slipi/package-lock.json и подписи версии в App.tsx. Обновите Cargo.lock командой cargo check -p slipi-control.
-3. Создайте и отправьте тег, например v0.3.3. Workflow запустится автоматически; Actions должны иметь право записи Contents. Возможен ручной запуск workflow с существующим тегом.
+3. Создайте и отправьте тег, например v0.3.4. Workflow запустится автоматически; Actions должны иметь право записи Contents. Возможен ручной запуск workflow с существующим тегом.
 4. Дождитесь успешного workflow и Windows EXE, Windows ZIP и манифестов в GitHub Release. Кнопка приложения получит готовый EXE при следующей проверке. Релиз становится публичным после загрузки всех assets.
 
 Локальная упаковка без публикации:
 
 ```powershell
-node scripts/source-update.mjs pack --version 0.3.3 --out ..\slipi-release
+node scripts/source-update.mjs pack --version 0.3.4 --out ..\slipi-release
 ```
 
-Для бинарной упаковки уже собранного файла: node scripts/windows-release.mjs --exe target/release/slipi-control.exe --out ..\slipi-release --version 0.3.3. Workflow делает это автоматически на Windows runner. Локальный EXE в репозиторий коммитить не требуется.
+Для бинарной упаковки уже собранного файла: node scripts/windows-release.mjs --exe target/release/slipi-control.exe --out ..\slipi-release --version 0.3.4. Workflow делает это автоматически на Windows runner. Локальный EXE в репозиторий коммитить не требуется.
 
 ## Данные
 
@@ -110,6 +110,6 @@ cargo build --locked --release -p slipi-control
 
 ## Переход с 0.3.0–0.3.2
 
-Один раз скачайте готовый Windows ZIP 0.3.3 из Releases, распакуйте в новую папку и запустите SLIPI_CONTROL.exe. Профили, настройки, прицелы и клипы остаются в прежних пользовательских каталогах. Старые START_SLIPI.cmd также умеют получить новые исходники и собрать их локально, но для готового Windows ZIP это не требуется.
+Один раз скачайте готовый Windows ZIP 0.3.4 из Releases, распакуйте в новую папку и запустите SLIPI_CONTROL.exe. Профили, настройки, прицелы и клипы остаются в прежних пользовательских каталогах. Старые START_SLIPI.cmd также умеют получить новые исходники и собрать их локально, но для готового Windows ZIP это не требуется.
 
-С версии 0.3.3 кнопка обновления загружает готовое приложение с GitHub и перезапускает его без Rust, Node.js и локальной компиляции.
+С версии 0.3.4 кнопка обновления загружает готовое приложение с GitHub и перезапускает его без Rust, Node.js и локальной компиляции.
