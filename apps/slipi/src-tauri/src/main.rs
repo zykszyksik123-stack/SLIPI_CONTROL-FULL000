@@ -127,7 +127,7 @@ fn main() {
             if let Err(error)=features::migrate_legacy_data(app.handle().clone()) { eprintln!("SLIPI data import: {error}"); }
             verification::stage("data loaded");
             hotkeys::start(app.handle().clone());
-            if features::portable_root().is_none() {let handle=app.handle().clone();tauri::async_runtime::spawn(async move {let mut settings=features::fps_widget_settings();if settings.enabled {settings.editing=false;let _=features::fps_widget_settings_save(handle.clone(),settings).await;let _=features::fps_overlay_set(handle,true).await;}});}
+            if features::portable_root().is_none() {features::restore_widget(app.handle().clone());}
             verification::start_if_requested(app.handle().clone());
             Ok(())
         })

@@ -14,7 +14,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -200,7 +200,23 @@ impl Drop for RecorderState {
 }
 
 #[derive(Default)]
-pub struct GameRuntime(Mutex<Option<ActiveGame>>);
+pub struct GameRuntime {
+    active: Mutex<Option<ActiveGame>>,
+    ticking: AtomicBool,
+}
+
+// Only one process scan/transition may own the automatic resources at a time.
+// The guard is Send and never holds a std::sync::Mutex across an await.
+struct GameTickGuard<'a>(&'a AtomicBool);
+impl Drop for GameTickGuard<'_> {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
+impl GameRuntime {
+    fn begin_tick(&self) -> Option<GameTickGuard<'_>> {
+        self.ticking.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok().map(|_| GameTickGuard(&self.ticking))
+    }
+}
 
 #[derive(Default)]
 pub struct FpsRuntime {
@@ -227,10 +243,13 @@ pub struct FpsWidgetSettings {
     pub theme: String,
     pub actions: bool,
     pub enabled: bool,
+    // None preserves legacy profile automation. An explicit toggle wins over
+    // every automatic game transition and survives a restart.
+    pub manual_enabled: Option<bool>,
 }
 
 impl Default for FpsWidgetSettings {
-    fn default()->Self { Self{cpu:true,gpu:true,ram:true,ping:true,fps:true,size:12,alpha:180,position:0,scale:1.0,x:None,y:None,pinned:true,editing:false,theme:"violet".into(),actions:true,enabled:false} }
+    fn default()->Self { Self{cpu:true,gpu:true,ram:true,ping:true,fps:true,size:12,alpha:180,position:0,scale:1.0,x:None,y:None,pinned:true,editing:false,theme:"violet".into(),actions:true,enabled:false,manual_enabled:None} }
 }
 
 impl Drop for FpsRuntime {
@@ -246,7 +265,7 @@ impl Drop for FpsRuntime {
 
 impl Drop for GameRuntime {
     fn drop(&mut self) {
-        if let Ok(active) = self.0.get_mut()
+        if let Ok(active) = self.active.get_mut()
             && let Some(plan) = active
                 .as_ref()
                 .and_then(|item| item.previous_power.as_ref())
@@ -261,12 +280,12 @@ impl Drop for GameRuntime {
 #[derive(Clone)]
 struct ActiveGame {
     game: String,
+    title: String,
     crosshair: bool,
     widget: bool,
     replay: bool,
     performance: bool,
     owns_overlay: bool,
-    owns_widget: bool,
     owns_replay: bool,
     previous_power: Option<String>,
 }
@@ -650,13 +669,24 @@ pub fn games_running() -> Result<Vec<String>, String> {
 pub async fn games_auto_tick(
     app: AppHandle,
     runtime: State<'_, GameRuntime>,
-    replay_state: State<'_, ReplayState>,
-    recorder_state: State<'_, RecorderState>,
+    _replay_state: State<'_, ReplayState>,
+    _recorder_state: State<'_, RecorderState>,
     _fps_state: State<'_, FpsRuntime>,
 ) -> Result<ActiveGameView, String> {
     if crate::source_updates::in_progress(&app) { return Err("Update in progress".into()); }
-    let profiles = games_list(app.clone())?;
-    let running = games_running()?;
+    let Some(_tick) = runtime.begin_tick() else {
+        let active = runtime.active.lock().map_err(|_| "Game runtime unavailable")?;
+        return Ok(ActiveGameView {
+            game: active.as_ref().map(|active| active.game.clone()),
+            title: active.as_ref().map(|active| active.title.clone()),
+        });
+    };
+    // Process enumeration starts tasklist and waits for it. Keep that work off
+    // the IPC executor, including when several frontend polls arrive together.
+    let scan_app = app.clone();
+    let (profiles, running) = tauri::async_runtime::spawn_blocking(move || {
+        Ok::<_, String>((games_list(scan_app)?, games_running()?))
+    }).await.map_err(|error| error.to_string())??;
     let next = profiles
         .iter()
         .find(|profile| {
@@ -666,7 +696,7 @@ pub async fn games_auto_tick(
         })
         .cloned();
     let previous = runtime
-        .0
+        .active
         .lock()
         .map_err(|_| "Game runtime unavailable")?
         .clone();
@@ -697,54 +727,35 @@ pub async fn games_auto_tick(
         if active.owns_overlay {
             crosshair_overlay_set(app.clone(), false, None).await?;
         }
-        if active.owns_widget {
-            let _ = fps_overlay_set(app.clone(), false).await;
-        }
         if active.owns_replay {
-            let _ = clips_replay_stop(replay_state.clone());
+            let stop_app = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || clips_replay_stop(stop_app.state())).await;
         }
         if let Some(plan) = active.previous_power {
-            let _ = hidden_command("powercfg.exe")
+            let _ = tauri::async_runtime::spawn_blocking(move || hidden_command("powercfg.exe")
                 .args(["/setactive", &plan])
-                .status();
+                .status()).await;
         }
     }
 
+    // Profile visibility is transient. It must never write the user's manual
+    // preference, including when leaving a game that originally showed it.
+    widget_auto_set(app.clone(), next.as_ref().is_some_and(|profile| profile.widget)).await?;
     let mut next_active = None;
     if let Some(profile) = &next {
         let owns_overlay = profile.crosshair && !crosshair_overlay_is_enabled(app.clone());
         if owns_overlay {
             crosshair_overlay_set(app.clone(), true, None).await?;
         }
-        let owns_widget = if profile.widget && !fps_overlay_is_enabled(app.clone()) {
-            fps_overlay_set(app.clone(), true).await.is_ok()
-        } else {
-            false
-        };
-        let owns_replay = if profile.replay && ffmpeg_path(&app).is_ok() {
-            let already_running = replay_state
-                .0
-                .lock()
-                .map_err(|_| "Replay state unavailable")?
-                .is_some();
-            if already_running {
-                false
-            } else {
-                clips_replay_start(
-                    app.clone(),
-                    replay_state.clone(),
-                    recorder_state.clone(),
-                    None,
-                    None,
-                    None,
-                )
-                .await?;
-                true
-            }
+        let owns_replay = if profile.replay {
+            // The capture worker checks ownership under CAPTURE_OPERATION;
+            // the IPC executor never waits on a long-lived capture mutex.
+            clips_replay_start_automatic(app.clone()).await?
         } else {
             false
         };
         let previous_power = if profile.performance {
+            tauri::async_runtime::spawn_blocking(move || {
             let output = hidden_command("powercfg.exe")
                 .arg("/getactivescheme")
                 .output()
@@ -761,22 +772,23 @@ pub async fn games_auto_tick(
                 .args(["/setactive", "SCHEME_MIN"])
                 .status();
             current
+            }).await.map_err(|error| error.to_string())?
         } else {
             None
         };
         next_active = Some(ActiveGame {
             game: profile.game.clone(),
+            title: profile.title.clone(),
             crosshair: profile.crosshair,
             widget: profile.widget,
             replay: profile.replay,
             performance: profile.performance,
             owns_overlay,
-            owns_widget,
             owns_replay,
             previous_power,
         });
     }
-    *runtime.0.lock().map_err(|_| "Game runtime unavailable")? = next_active;
+    *runtime.active.lock().map_err(|_| "Game runtime unavailable")? = next_active;
     Ok(ActiveGameView {
         game: next.as_ref().map(|profile| profile.game.clone()),
         title: next.as_ref().map(|profile| profile.title.clone()),
@@ -1413,8 +1425,18 @@ fn selected_capture_source(app: &AppHandle) -> Result<ClipCaptureSource, String>
     clips_capture_sources(app.clone())?.into_iter().find(|source| source.id == id).ok_or_else(|| "CAPTURE_SOURCE_UNAVAILABLE".into())
 }
 
-fn minimize_recording_window(app: &AppHandle, source: &ClipCaptureSource) -> Result<bool, String> {
-    if source.kind != "screen" || !clips_capture_settings(app.clone())?.minimize_on_record { return Ok(false); }
+#[derive(Clone, Copy)]
+enum CaptureStartOrigin { Explicit, Automatic }
+
+fn capture_should_minimize(origin: CaptureStartOrigin, source_kind: &str, preference: bool) -> bool {
+    matches!(origin, CaptureStartOrigin::Explicit) && source_kind == "screen" && preference
+}
+
+fn minimize_recording_window(app: &AppHandle, source: &ClipCaptureSource, origin: CaptureStartOrigin) -> Result<bool, String> {
+    // Automatic background capture must never change the main window, even
+    // when the user opted to minimize for an explicit recording/replay start.
+    if !matches!(origin, CaptureStartOrigin::Explicit) { return Ok(false); }
+    if !capture_should_minimize(origin, &source.kind, clips_capture_settings(app.clone())?.minimize_on_record) { return Ok(false); }
     if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true) {
             window.minimize().map_err(|error| error.to_string())?;
@@ -1687,7 +1709,7 @@ fn clips_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Option<u32
     let bitrate = format!("{}M", bitrate_mbps.unwrap_or(12).clamp(4, 40));
     let audio_inputs = selected_audio_inputs(&app)?;
     let source = selected_capture_source(app)?;
-    let minimized = minimize_recording_window(app, &source)?;
+    let minimized = minimize_recording_window(app, &source, CaptureStartOrigin::Explicit)?;
     let capture = spawn_capture(
         ffmpeg,
         &audio_inputs,
@@ -2014,15 +2036,17 @@ fn capture_command_source(
     command.args(["-y", "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-stats_period", "0.1"]);
     // Open video before probing microphone/loopback. Previously audio initialization
     // could consume seconds before gdigrab started, making the beginning disappear.
+    // Leave thread_queue_size unset: its input/output scope differs across FFmpeg
+    // versions, and an incompatible placement prevents every capture from starting.
     append_capture_video_input(&mut command, fps, source);
     let mut audio_count = 0usize;
     if loopback {
-        command.args(["-thread_queue_size", "512", "-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]);
+        command.args(["-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]);
         audio_count += 1;
     }
     for device in audio_inputs {
         command
-            .args(["-thread_queue_size", "512", "-f", "dshow", "-i"])
+            .args(["-f", "dshow", "-i"])
             .arg(format!("audio={device}"));
         audio_count += 1;
     }
@@ -2091,7 +2115,7 @@ fn append_capture_video_input(command: &mut Command, fps: &str, source: Option<&
         command.args(["-re", "-f", "lavfi", "-i"]).arg(format!("testsrc2=size=64x64:rate={fps}"));
         return;
     }
-    command.args(["-thread_queue_size", "512", "-f", "gdigrab", "-framerate"]).arg(fps);
+    command.args(["-f", "gdigrab", "-framerate"]).arg(fps);
     if let Some(source) = source.filter(|source| source.kind == "screen") {
         command.args(["-offset_x", &source.x.to_string(), "-offset_y", &source.y.to_string(), "-video_size", &format!("{}x{}", source.width, source.height)]);
     }
@@ -2110,10 +2134,19 @@ pub async fn clips_replay_start(
 ) -> Result<(), String> {
     ensure_ffmpeg(&app).await?;
     let _ = (&state, &recorder);
-    tauri::async_runtime::spawn_blocking(move || clips_replay_start_inner(&app, fps, bitrate_mbps, seconds)).await.map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || clips_replay_start_inner(&app, fps, bitrate_mbps, seconds, CaptureStartOrigin::Explicit).map(|_| ())).await.map_err(|error| error.to_string())?
 }
 
-fn clips_replay_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Option<u32>, seconds: Option<u32>) -> Result<(), String> {
+async fn clips_replay_start_automatic(app: AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // Availability may enumerate PATH via where.exe. Automatic capture
+        // never downloads software and never blocks the async IPC executor.
+        if ffmpeg_path(&app).is_err() { return Ok(false); }
+        clips_replay_start_inner(&app, None, None, None, CaptureStartOrigin::Automatic)
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn clips_replay_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Option<u32>, seconds: Option<u32>, origin: CaptureStartOrigin) -> Result<bool, String> {
     let _operation = CAPTURE_OPERATION.lock().map_err(|_| "Recorder state unavailable")?;
     let state = app.state::<ReplayState>();
     let recorder = app.state::<RecorderState>();
@@ -2140,7 +2173,7 @@ fn clips_replay_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Opt
         active.take();
     }
     if active.is_some() {
-        return Ok(());
+        return Ok(false);
     }
     let root = local_app_data()
         .map(PathBuf::from)
@@ -2159,7 +2192,7 @@ fn clips_replay_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Opt
     let directory = replay_dir(&app)?;
     clear_replay_segments(&directory)?;
     let source = selected_capture_source(&app)?;
-    let minimized = minimize_recording_window(&app, &source)?;
+    let minimized = minimize_recording_window(&app, &source, origin)?;
     let mut capture = start_replay_child(&app, &directory, seconds, fps, bitrate_mbps).map_err(|error| { if minimized { restore_recording_window(&app); } error })?;
     if minimized { capture.restore_main = Some(app.clone()); }
     *active = Some(ReplaySession {
@@ -2170,7 +2203,7 @@ fn clips_replay_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Opt
         bitrate_mbps,
     });
     let _ = app.emit("slipi-clips-changed", ());
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
@@ -2606,6 +2639,66 @@ fn tasklist_processes() -> Result<Vec<(String, u32)>, String> {
 
 static WIDGET_WINDOW_LOCK:Mutex<()>=Mutex::new(());
 
+struct WidgetRequests {
+    entry: Mutex<()>,
+    generation: AtomicU64,
+    manual: AtomicU8,
+    automatic: AtomicBool,
+}
+
+impl WidgetRequests {
+    const fn new() -> Self {
+        Self { entry: Mutex::new(()), generation: AtomicU64::new(0), manual: AtomicU8::new(0), automatic: AtomicBool::new(false) }
+    }
+
+    fn manual_request(&self, enabled: Option<bool>) -> Result<u64, String> {
+        let _entry = self.entry.lock().map_err(|_| "Widget requests unavailable")?;
+        // Publish intent before queueing the blocking worker. An automatic or
+        // appearance task that gets the window lock first already sees OFF.
+        if let Some(enabled) = enabled { self.manual.store(if enabled { 2 } else { 1 }, Ordering::Release); }
+        Ok(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    fn snapshot(&self) -> u64 { self.generation.load(Ordering::Acquire) }
+    fn is_current(&self, generation: u64) -> bool { self.snapshot() == generation }
+    fn manual_override(&self) -> Option<bool> {
+        match self.manual.load(Ordering::Acquire) { 1 => Some(false), 2 => Some(true), _ => None }
+    }
+
+    fn publish_show(&self, settings: &FpsWidgetSettings, publish: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        // Order the final SHOW and visible event against receipt of manual OFF.
+        // Never hold this gate while creating a webview or preparing its layout.
+        let _entry = self.entry.lock().map_err(|_| "Widget requests unavailable")?;
+        if widget_enabled(settings, self.automatic.load(Ordering::Acquire), self.manual_override()) {
+            publish()?;
+        }
+        Ok(())
+    }
+}
+
+static WIDGET_REQUESTS: WidgetRequests = WidgetRequests::new();
+
+fn widget_enabled(settings: &FpsWidgetSettings, automatic: bool, pending_manual: Option<bool>) -> bool {
+    pending_manual.or(settings.manual_enabled).unwrap_or(settings.enabled || automatic)
+}
+
+fn apply_widget_manual_intent(settings: &mut FpsWidgetSettings, intent: Option<bool>) {
+    if let Some(enabled) = intent {
+        settings.enabled = enabled;
+        settings.manual_enabled = Some(enabled);
+        if !enabled { settings.editing = false; }
+    }
+}
+
+fn merge_widget_appearance(mut requested: FpsWidgetSettings, current: &FpsWidgetSettings) -> FpsWidgetSettings {
+    // Frontend saves may have been started before the native visibility/edit
+    // command. These three fields are exclusively owned by native commands.
+    requested.enabled = current.enabled;
+    requested.manual_enabled = current.manual_enabled;
+    requested.editing = current.editing;
+    requested
+}
+
 fn normalized_widget(mut settings:FpsWidgetSettings)->FpsWidgetSettings {
     settings.size=settings.size.clamp(10,24);settings.alpha=settings.alpha.clamp(20,255);
     settings.position=settings.position.min(5);
@@ -2614,19 +2707,22 @@ fn normalized_widget(mut settings:FpsWidgetSettings)->FpsWidgetSettings {
     settings
 }
 fn widget_dimensions(settings:&FpsWidgetSettings)->(u32,u32){
-    let rows=[settings.fps,settings.cpu,settings.gpu,settings.ram,settings.ping].into_iter().filter(|v|*v).count().max(1);
-    ((330.0*settings.scale).round()as u32,((52.0+rows as f64*(settings.size as f64+8.0)+if settings.editing{82.0}else{0.0})*settings.scale).round()as u32)
+    let content=8+[(settings.fps,214),(settings.cpu,76),(settings.gpu,76),(settings.ram,76),(settings.ping,84)].into_iter().filter(|(enabled,_)|*enabled).map(|(_,width)|width).sum::<u32>();
+    let width=(content as f64*settings.size as f64/12.0).max(if settings.editing{360.0}else{140.0}).ceil();
+    let height=settings.size+8+if settings.editing{if settings.actions{84}else{54}}else{0};
+    ((width*settings.scale).round()as u32,(height as f64*settings.scale).round()as u32)
 }
 fn place_widget(app:&AppHandle,window:&tauri::WebviewWindow,settings:&FpsWidgetSettings)->Result<(),String>{
     let (logical_width,logical_height)=widget_dimensions(settings);
     let dpi=window.scale_factor().unwrap_or(1.0);
-    let (width,height)=((logical_width as f64*dpi).round()as u32,(logical_height as f64*dpi).round()as u32);
-    window.set_size(tauri::PhysicalSize::new(width,height)).map_err(|e|e.to_string())?;
+    let (desired_width,desired_height)=((logical_width as f64*dpi).round()as u32,(logical_height as f64*dpi).round()as u32);
     let monitors=app.available_monitors().map_err(|e|e.to_string())?;
     let monitor=monitors.iter().find(|monitor|{
         if let(Some(x),Some(y))=(settings.x,settings.y){let p=monitor.position();let size=monitor.size();x>=p.x&&y>=p.y&&x<p.x+size.width as i32&&y<p.y+size.height as i32}else{false}
     }).or(monitors.first()).ok_or("No monitor is available")?;
     let bounds=monitor.size();let origin=monitor.position();
+    let (width,height)=(desired_width.min(bounds.width),desired_height.min(bounds.height));
+    window.set_size(tauri::PhysicalSize::new(width,height)).map_err(|e|e.to_string())?;
     let x=settings.x.unwrap_or_else(||origin.x+match settings.position%3{0=>12,1=>(bounds.width as i32-width as i32)/2,_=>bounds.width as i32-width as i32-12});
     let y=settings.y.unwrap_or_else(||origin.y+if settings.position<3{12}else{bounds.height as i32-height as i32-12});
     let max_x=origin.x+(bounds.width.saturating_sub(width))as i32;let max_y=origin.y+(bounds.height.saturating_sub(height))as i32;
@@ -2636,48 +2732,96 @@ fn place_widget(app:&AppHandle,window:&tauri::WebviewWindow,settings:&FpsWidgetS
     app.emit("slipi-widget-settings",settings).map_err(|e|e.to_string())?;
     Ok(())
 }
-fn widget_set_blocking(app:AppHandle,enabled:bool)->Result<(),String>{
-    let _guard=WIDGET_WINDOW_LOCK.lock().map_err(|_|"Widget state unavailable")?;
-    {let mut settings=fps_widget_settings();settings.enabled=enabled;if !enabled{settings.editing=false;}save_widget(settings)?;}
-    if !enabled{
-        if let Some(window)=app.get_webview_window("fps-overlay"){window.hide().map_err(|e|e.to_string())?;}
+// Caller owns WIDGET_WINDOW_LOCK. Reuse the hidden webview so toggling never
+// races a close/create cycle, and play mode is always click-through.
+fn widget_render_locked(app:&AppHandle,settings:&FpsWidgetSettings)->Result<(),String>{
+    let enabled=widget_enabled(settings,WIDGET_REQUESTS.automatic.load(Ordering::Acquire),WIDGET_REQUESTS.manual_override());
+    if !enabled||!settings.fps{
         let fps=app.state::<FpsRuntime>();
         if let Ok(mut slot)=fps.child.lock(){if let Some(mut process)=slot.take(){let _=process.kill();let _=process.wait();}}
         if let Ok(mut frames)=fps.frames.lock(){frames.clear();}
+    }
+    if !enabled{
+        if let Some(window)=app.get_webview_window("fps-overlay"){window.hide().map_err(|e|e.to_string())?;}
         app.emit("slipi-widget-visible",false).map_err(|e|e.to_string())?;
         return Ok(())
     }
-    let settings=fps_widget_settings();
     // FPS is an optional provider, not a prerequisite for the CPU/RAM widget.
     if settings.fps{if let Err(error)=start_fps(&app.state::<FpsRuntime>()){let _=app.emit("slipi-widget-provider-error",error);}}
     let window=if let Some(window)=app.get_webview_window("fps-overlay"){window}else{
         // Build from this blocking worker. On Windows WebView2 creation is asynchronous;
         // invoking build from a synchronous IPC/main-thread callback deadlocks its message pump.
-        WebviewWindowBuilder::new(&app,"fps-overlay",WebviewUrl::App("index.html?fps=1".into()))
-            .data_directory(webview_data_dir(&app)).additional_browser_args(BROWSER_ARGS)
+        WebviewWindowBuilder::new(app,"fps-overlay",WebviewUrl::App("index.html?fps=1".into()))
+            .data_directory(webview_data_dir(app)).additional_browser_args(BROWSER_ARGS)
             .title("SLIPI CONTROL Widget").decorations(false).transparent(true).shadow(false)
             .always_on_top(true).skip_taskbar(true).focused(false).resizable(false)
             .inner_size(330.0,190.0).position(12.0,12.0).visible(false)
             .build().map_err(|e|format!("Could not open widget: {e}"))?
     };
-    place_widget(&app,&window,&settings)?;window.show().map_err(|e|e.to_string())?;
-    app.emit("slipi-widget-visible",true).map_err(|e|e.to_string())?;Ok(())
+    place_widget(app,&window,settings)?;
+    // A manual OFF can arrive while WebView2 is being created. Do not publish
+    // an obsolete SHOW after that newer intent has already been received.
+    WIDGET_REQUESTS.publish_show(settings,||{
+        window.show().map_err(|e|e.to_string())?;
+        app.emit("slipi-widget-visible",true).map_err(|e|e.to_string())
+    })
+}
+
+async fn widget_auto_set(app:AppHandle,enabled:bool)->Result<(),String>{
+    let generation=WIDGET_REQUESTS.snapshot();
+    tauri::async_runtime::spawn_blocking(move||{
+        let _guard=WIDGET_WINDOW_LOCK.lock().map_err(|_|"Widget state unavailable")?;
+        if !WIDGET_REQUESTS.is_current(generation){return Ok(())}
+        WIDGET_REQUESTS.automatic.store(enabled,Ordering::Release);
+        widget_render_locked(&app,&fps_widget_settings())
+    }).await.map_err(|e|e.to_string())?
+}
+
+pub fn restore_widget(app:AppHandle){
+    let generation=WIDGET_REQUESTS.snapshot();
+    tauri::async_runtime::spawn_blocking(move||{
+        let result=(||{
+            let _guard=WIDGET_WINDOW_LOCK.lock().map_err(|_|"Widget state unavailable")?;
+            if !WIDGET_REQUESTS.is_current(generation){return Ok(())}
+            // Read only after taking the lock; never restore an async snapshot.
+            let mut settings=fps_widget_settings();settings.editing=false;
+            let settings=save_widget(settings)?;
+            widget_render_locked(&app,&settings)
+        })();
+        if let Err(error)=result {eprintln!("SLIPI widget restore: {error}");}
+    });
 }
 #[tauri::command]
-pub async fn fps_overlay_set(app:AppHandle,enabled:bool)->Result<(),String>{tauri::async_runtime::spawn_blocking(move||widget_set_blocking(app,enabled)).await.map_err(|e|e.to_string())?}
+pub async fn fps_overlay_set(app:AppHandle,enabled:bool)->Result<(),String>{
+    let generation=WIDGET_REQUESTS.manual_request(Some(enabled))?;
+    tauri::async_runtime::spawn_blocking(move||{
+        let _guard=WIDGET_WINDOW_LOCK.lock().map_err(|_|"Widget state unavailable")?;
+        if !WIDGET_REQUESTS.is_current(generation){return Ok(())}
+        let mut settings=fps_widget_settings();
+        apply_widget_manual_intent(&mut settings,WIDGET_REQUESTS.manual_override());
+        let settings=save_widget(settings)?;
+        widget_render_locked(&app,&settings)?;
+        app.emit("slipi-widget-settings",&settings).map_err(|e|e.to_string())
+    }).await.map_err(|e|e.to_string())?
+}
 #[tauri::command]
 pub fn fps_overlay_is_enabled(app:AppHandle)->bool{app.get_webview_window("fps-overlay").and_then(|w|w.is_visible().ok()).unwrap_or(false)}
 #[tauri::command]
 pub async fn fps_widget_edit_set(app:AppHandle,enabled:bool)->Result<FpsWidgetSettings,String>{
+    let generation=WIDGET_REQUESTS.manual_request(enabled.then_some(true))?;
     tauri::async_runtime::spawn_blocking(move||{
-        let mut settings=fps_widget_settings();settings.editing=enabled;
-        save_widget(settings.clone())?;
-        if enabled{widget_set_blocking(app.clone(),true)?;}else if let Some(window)=app.get_webview_window("fps-overlay"){place_widget(&app,&window,&settings)?;}
+        let _guard=WIDGET_WINDOW_LOCK.lock().map_err(|_|"Widget state unavailable")?;
+        if !WIDGET_REQUESTS.is_current(generation){return Ok(fps_widget_settings())}
+        let mut settings=fps_widget_settings();
+        apply_widget_manual_intent(&mut settings,WIDGET_REQUESTS.manual_override());
+        settings.editing=enabled;
+        let settings=save_widget(settings)?;
+        widget_render_locked(&app,&settings)?;
         app.emit("slipi-widget-settings",&settings).map_err(|e|e.to_string())?;Ok(settings)
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-pub async fn fps_widget_position_save(app:AppHandle,x:i32,y:i32)->Result<FpsWidgetSettings,String>{tauri::async_runtime::spawn_blocking(move||{let mut settings=fps_widget_settings();settings.x=Some(x);settings.y=Some(y);let settings=save_widget(settings)?;app.emit("slipi-widget-settings",&settings).map_err(|e|e.to_string())?;Ok(settings)}).await.map_err(|e|e.to_string())?}
+pub async fn fps_widget_position_save(app:AppHandle,x:i32,y:i32)->Result<FpsWidgetSettings,String>{tauri::async_runtime::spawn_blocking(move||{let _guard=WIDGET_WINDOW_LOCK.lock().map_err(|_|"Widget state unavailable")?;let mut settings=fps_widget_settings();settings.x=Some(x);settings.y=Some(y);let settings=save_widget(settings)?;app.emit("slipi-widget-settings",&settings).map_err(|e|e.to_string())?;Ok(settings)}).await.map_err(|e|e.to_string())?}
 #[tauri::command]
 pub async fn fps_widget_action(app:AppHandle,action:String)->Result<(),String>{crate::hotkeys::perform_action(app,action).await}
 #[tauri::command]
@@ -2691,7 +2835,7 @@ fn fps_current_blocking(
         return Ok(None);
     }
     let name = game
-        .0
+        .active
         .lock()
         .map_err(|_| "Game runtime unavailable")?
         .as_ref()
@@ -2792,7 +2936,12 @@ pub fn fps_widget_settings()->FpsWidgetSettings{
 }
 fn save_widget(settings:FpsWidgetSettings)->Result<FpsWidgetSettings,String>{let _guard=DATA_WRITE_LOCK.lock().map_err(|_|"Settings store unavailable")?;let settings=normalized_widget(settings);write_json(&widget_settings_path()?,&settings)?;Ok(settings)}
 #[tauri::command]
-pub async fn fps_widget_settings_save(app:AppHandle,settings:FpsWidgetSettings)->Result<FpsWidgetSettings,String>{tauri::async_runtime::spawn_blocking(move||{let settings=save_widget(settings)?;if let Some(window)=app.get_webview_window("fps-overlay"){place_widget(&app,&window,&settings)?;}app.emit("slipi-widget-settings",&settings).map_err(|e|e.to_string())?;Ok(settings)}).await.map_err(|e|e.to_string())?}
+pub async fn fps_widget_settings_save(app:AppHandle,settings:FpsWidgetSettings)->Result<FpsWidgetSettings,String>{tauri::async_runtime::spawn_blocking(move||{
+    let _guard=WIDGET_WINDOW_LOCK.lock().map_err(|_|"Widget state unavailable")?;
+    let settings=save_widget(merge_widget_appearance(settings,&fps_widget_settings()))?;
+    if app.get_webview_window("fps-overlay").is_some(){widget_render_locked(&app,&settings)?;}
+    app.emit("slipi-widget-settings",&settings).map_err(|e|e.to_string())?;Ok(settings)
+}).await.map_err(|e|e.to_string())?}
 
 fn chrono_stamp() -> String {
     // Epoch-based names avoid a clock dependency and collisions.
@@ -2806,6 +2955,125 @@ fn chrono_stamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn game_tick_guard_rejects_overlapping_scans_and_releases_after_failure() {
+        let runtime = Arc::new(GameRuntime::default());
+        let tick = runtime.begin_tick().unwrap();
+        let concurrent = runtime.clone();
+        assert!(thread::spawn(move || concurrent.begin_tick().is_none()).join().unwrap());
+        drop(tick);
+        assert!(runtime.begin_tick().is_some());
+        let failed_transition = || -> Result<(), &'static str> {
+            let _tick = runtime.begin_tick().unwrap();
+            Err("profile failed")
+        };
+        assert!(failed_transition().is_err());
+        assert!(runtime.begin_tick().is_some());
+    }
+
+    #[test]
+    fn automatic_capture_never_minimizes_even_with_explicit_minimize_preference() {
+        for source in ["screen", "window"] {
+            for preference in [false, true] {
+                assert!(!capture_should_minimize(CaptureStartOrigin::Automatic, source, preference));
+            }
+        }
+        assert!(capture_should_minimize(CaptureStartOrigin::Explicit, "screen", true));
+        assert!(!capture_should_minimize(CaptureStartOrigin::Explicit, "screen", false));
+        assert!(!capture_should_minimize(CaptureStartOrigin::Explicit, "window", true));
+    }
+
+    #[test]
+    fn explicit_widget_off_survives_profiles_restart_and_stale_appearance_save() {
+        let root = std::env::temp_dir().join(format!("slipi-widget-off-test-{}", chrono_stamp()));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("widget.json");
+        let mut settings = FpsWidgetSettings::default();
+        let mut stale_frontend = settings.clone();
+        stale_frontend.enabled = true;
+        stale_frontend.editing = true;
+        stale_frontend.size = 19;
+        assert!(widget_enabled(&settings, true, None), "legacy profiles still show the widget");
+        assert!(!widget_enabled(&settings, false, None), "profile exit hides a transient widget");
+        apply_widget_manual_intent(&mut settings, Some(false));
+        for automatic in [true, false, true] {
+            assert!(!widget_enabled(&settings, automatic, None));
+            write_json(&file, &settings).unwrap();
+            settings = read_json(&file).unwrap();
+        }
+        let settings = merge_widget_appearance(stale_frontend, &settings);
+        assert_eq!((settings.manual_enabled, settings.enabled, settings.editing, settings.size), (Some(false), false, false, 19));
+        write_json(&file, &settings).unwrap();
+        let restarted: FpsWidgetSettings = read_json(&file).unwrap();
+        assert!(!widget_enabled(&restarted, true, None));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manual_widget_intent_invalidates_queued_startup_profile_and_enable_tasks() {
+        let requests = WidgetRequests::new();
+        let startup = requests.snapshot();
+        let profile = requests.snapshot();
+        let old_enable = requests.manual_request(Some(true)).unwrap();
+        let disable = requests.manual_request(Some(false)).unwrap();
+        for stale in [startup, profile, old_enable] { assert!(!requests.is_current(stale)); }
+        assert!(requests.is_current(disable));
+        let old_disk = FpsWidgetSettings { enabled: true, manual_enabled: Some(true), ..Default::default() };
+        assert!(!widget_enabled(&old_disk, true, requests.manual_override()), "OFF applies before its worker writes disk");
+        let edit_off = requests.manual_request(None).unwrap();
+        let mut current = old_disk;
+        apply_widget_manual_intent(&mut current, requests.manual_override());
+        current.editing = false;
+        assert!(requests.is_current(edit_off));
+        assert_eq!(current.manual_enabled, Some(false));
+        assert!(!widget_enabled(&current, true, None));
+    }
+
+    #[test]
+    fn manual_widget_off_orders_against_final_show_publication() {
+        let requests = Arc::new(WidgetRequests::new());
+        requests.manual_request(Some(true)).unwrap();
+        let settings = FpsWidgetSettings { enabled: true, manual_enabled: Some(true), ..Default::default() };
+        let (show_started_tx, show_started_rx) = std::sync::mpsc::channel();
+        let (finish_show_tx, finish_show_rx) = std::sync::mpsc::channel();
+        let publishing = requests.clone();
+        let stale_settings = settings.clone();
+        let show = thread::spawn(move || publishing.publish_show(&stale_settings, || {
+            show_started_tx.send(()).unwrap();
+            finish_show_rx.recv().unwrap();
+            Ok(())
+        }).unwrap());
+        show_started_rx.recv().unwrap();
+        // OFF cannot be received between the final enabled check and SHOW/event.
+        assert!(requests.entry.try_lock().is_err());
+        let disabling = requests.clone();
+        let off = thread::spawn(move || disabling.manual_request(Some(false)).unwrap());
+        finish_show_tx.send(()).unwrap();
+        show.join().unwrap();
+        let off_generation = off.join().unwrap();
+        assert!(requests.is_current(off_generation));
+        // A webview finishing creation after OFF cannot publish its stale ON.
+        requests.publish_show(&settings, || panic!("obsolete SHOW after manual OFF")).unwrap();
+    }
+
+    #[test]
+    fn explicit_widget_on_survives_profile_exit_and_edit_off_does_not_enable_hidden_widget() {
+        let mut settings = FpsWidgetSettings::default();
+        settings.editing = false;
+        assert!(!widget_enabled(&settings, false, None));
+        apply_widget_manual_intent(&mut settings, Some(true));
+        settings.editing = true;
+        assert!(widget_enabled(&settings, false, None));
+        settings.editing = false;
+        assert!(widget_enabled(&settings, false, None));
+        apply_widget_manual_intent(&mut settings, Some(false));
+        settings.editing = false;
+        assert!(!widget_enabled(&settings, true, None));
+        let legacy: FpsWidgetSettings = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert_eq!(legacy.manual_enabled, None);
+        assert!(widget_enabled(&legacy, true, None));
+    }
+
     #[test]
     fn ping_latency_ignores_packet_bytes_and_handles_english_and_russian_output() {
         for (output, expected) in [
@@ -2906,6 +3174,29 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-offset_x", "-1920"]));
         assert!(args.windows(2).any(|pair| pair == ["-video_size", "1920x1080"]));
         assert!(args.windows(2).any(|pair| pair == ["-i", "desktop"]));
+    }
+    #[test]
+    fn real_capture_inputs_omit_version_dependent_thread_queue_size() {
+        let screen = ClipCaptureSource { id: "screen:0,0".into(), title: "Monitor".into(), kind: "screen".into(), x: 0, y: 0, width: 1920, height: 1080 };
+        let window = ClipCaptureSource { id: "window:123abc".into(), title: "Game".into(), kind: "window".into(), x: 0, y: 0, width: 641, height: 479 };
+        // Exercise production gdigrab paths: the synthetic integration source
+        // bypasses these arguments and cannot catch an invalid device option.
+        for source in [None, Some(&screen), Some(&window)] {
+            for loopback in [false, true] {
+                for microphone in [false, true] {
+                    let audio_inputs = if microphone { vec!["Microphone".into()] } else { vec![] };
+                    let command = capture_command_source(PathBuf::from("ffmpeg.exe"), &audio_inputs, loopback, "30", "8M", Path::new("clip.mp4"), false, None, None, source);
+                    let args: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+                    assert!(args.windows(2).any(|pair| pair == ["-f", "gdigrab"]));
+                    assert!(!args.iter().any(|argument| argument == "-thread_queue_size"), "{args:?}");
+                    let inputs: Vec<_> = args.windows(2).filter(|pair| pair[0] == "-i").map(|pair| pair[1].as_str()).collect();
+                    let mut expected = vec![if source.is_some_and(|source| source.kind == "window") { "hwnd=1194684" } else { "desktop" }];
+                    if loopback { expected.push("pipe:0"); }
+                    if microphone { expected.push("audio=Microphone"); }
+                    assert_eq!(inputs, expected);
+                }
+            }
+        }
     }
     #[test]
     #[cfg(windows)]

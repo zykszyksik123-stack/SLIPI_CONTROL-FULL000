@@ -4,25 +4,27 @@ const {chromium}=createRequire(import.meta.url)(process.env.SLIPI_PLAYWRIGHT_MOD
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../apps/slipi');
 const catalog=JSON.parse(fs.readFileSync(path.join(root,'src-tauri/crosshair-catalog.json'),'utf8')).map((row,i)=>({id:'builtin:'+i,name:row.name,category:row.category,builtIn:true,favorite:false,legacy:{spec:row.spec},kind:'cross',color:'#ffffff',size:16,thickness:2,gap:3,dot:false,pixels:[]}));
 const browser=await chromium.launch({channel:'msedge',headless:true,args:['--disable-gpu','--disable-gpu-sandbox','--in-process-gpu']});
-const errors=[],checks=[];const page=await browser.newPage({viewport:{width:1440,height:960}});
-try{
+const errors=[],checks=[];const page=await browser.newPage({viewport:{width:1440,height:960}});let diagnosticPage=page;
+async function preparePage(page,{widgetEnabled=false}={}){
  page.on('pageerror',e=>errors.push(e.message));page.on('console',e=>{if(e.type()==='error')errors.push(e.text());});
  await page.route('https://slipi.test/**',async route=>{const name=path.resolve(root,'dist','.'+new URL(route.request().url()).pathname.replace(/\/$/,'/index.html'));if(!name.startsWith(path.join(root,'dist')+path.sep)){await route.abort();return;}await route.fulfill({path:name,contentType:name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':name.endsWith('.svg')?'image/svg+xml':'text/html'});});
- await page.addInitScript(({catalog})=>{
+ await page.addInitScript(({catalog,widgetEnabled})=>{
   const callbacks=new Map(),listeners=new Map();let id=0;
-  const state=window.__hubTest={catalog,saved:[],active:catalog.find(v=>v.name.includes('Simple-Ring'))||catalog[0],overlay:false,widget:false,record:false,replay:false,capturing:false,previewCalls:0,maxPreview:0,previewActive:0,opens:[],calls:[],
+  const state=window.__hubTest={catalog,saved:[],active:catalog.find(v=>v.name.includes('Simple-Ring'))||catalog[0],overlay:false,widget:widgetEnabled,record:false,replay:false,capturing:false,previewCalls:0,maxPreview:0,previewActive:0,opens:[],calls:[],requests:[],
    widgetSettings:{cpu:true,gpu:true,ram:true,ping:true,fps:true,size:12,alpha:180,position:0,scale:1,x:null,y:null,pinned:true,editing:false,theme:'violet',actions:true},
    hotkeys:['record','replay','crosshair','widget','widgetEdit','main'].map((action,i)=>({action,shortcut:['Ctrl+Shift+F8','Ctrl+Shift+F9','Ctrl+Shift+F10','Ctrl+Shift+F11','Ctrl+Shift+F12','Ctrl+Shift+Home'][i],label:''})),
    settings:{fps:30,bitrateMbps:8,replaySeconds:15,folder:'C:\\SLIPI QA clips'},audio:{systemEnabled:true,microphoneEnabled:false,systemDevice:'',microphoneDevice:''},capture:{sourceId:'screen:primary',minimizeOnRecord:true},
    media:Array.from({length:1000},(_,i)=>({name:`Clip ${String(i).padStart(4,'0')}${i%4===0?'.png':'.mp4'}`,path:`C:\\SLIPI QA clips\\clip${i}${i%4===0?'.png':'.mp4'}`,mediaType:i%4===0?'photo':'video',bytes:1024*1024,modifiedUnix:1800000000-i}))};
   const emit=(name,payload)=>{for(const [event,handler] of listeners.values())if(event===name)callbacks.get(handler)?.({event:name,id:1,payload});};
+  state.emit=emit;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
   window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},convertFileSrc:p=>p,transformCallback(fn){callbacks.set(++id,fn);return id;},unregisterCallback(key){callbacks.delete(key);},invoke:async(command,args={})=>{
    state.calls.push(command);
+   state.requests.push({command,args:JSON.parse(JSON.stringify(args))});
    if(command==='plugin:event|listen'){listeners.set(++id,[args.event,args.handler]);return id;}if(command==='plugin:event|unlisten'){listeners.delete(args.eventId);return null;}
    if(command==='system_snapshot')return {cpu:.23,cpu_available:true,memory_used:8*2**30,memory_total:16*2**30,disk_used:100*2**30,disk_total:500*2**30,uptime_seconds:123456};
    if(command==='games_auto_tick')return {game:null,title:null};if(['games_list','games_history','games_running','hotkey_status'].includes(command))return [];
-   if(command==='clips_recent')return state.media.slice(0,args.limit||1);
+   if(command==='fps_current')return 131;if(command==='fps_widget_stats')return {gpuPercent:81,pingMs:12};if(command==='clips_recent')return state.media.slice(0,args.limit||1);
    if(command==='crosshairs_catalog')return state.catalog;if(command==='crosshairs_list')return state.saved;if(command==='crosshair_active')return state.active;
    if(command==='crosshairs_save'){state.saved=[...state.saved.filter(v=>v.id!==args.design.id),args.design];return state.saved;}
    if(command==='crosshairs_delete'){state.saved=state.saved.filter(v=>v.id!==args.id);return state.saved;}
@@ -45,11 +47,24 @@ try{
    if(command==='clips_open'){state.opens.push(args.path);return null;}if(command==='clips_audio_devices')return ['QA mic'];
    return null;
   }};
- },{catalog});
+ },{catalog,widgetEnabled});
+}
+async function waitForWidgetTelemetry(scope){
+ for(const value of ['131','23%','81%','50%','12 ms'])await scope.getByText(value,{exact:true}).first().waitFor({state:'visible'});
+ assert.ok(await scope.locator('.slipi-fps-history polyline').count()>0,'FPS history contains a sample');
+}
+async function assertWidgetFits(page){
+ const box=await page.locator('.slipi-game-widget').boundingBox(),viewport=page.viewportSize();
+ assert.ok(box&&box.width>0&&box.height>0,'widget has visible dimensions');
+ assert.ok(box.x>=-1&&box.y>=-1&&box.x+box.width<=viewport.width+1&&box.y+box.height<=viewport.height+1,`widget fits ${viewport.width}×${viewport.height}: ${JSON.stringify(box)}`);
+ return box;
+}
+try{
+ await preparePage(page);
  await page.goto('https://slipi.test/');
  assert.equal(await page.locator('nav button').count(),5);assert.equal(await page.locator('nav small').count(),0);await page.getByText('23%',{exact:true}).first().waitFor();checks.push('five sections, no navigation numbering, telemetry rendering');
  const shots=process.env.SLIPI_QA_SCREENSHOTS;if(shots){fs.mkdirSync(shots,{recursive:true});await page.screenshot({path:path.join(shots,'home.png'),fullPage:true});}
- await page.getByRole('navigation').getByRole('button',{name:'Игры',exact:true}).click();await page.getByRole('heading',{name:'Твоя библиотека 0',exact:true}).waitFor();checks.push('Games page');
+ await page.getByRole('navigation').getByRole('button',{name:'Игры',exact:true}).click();await page.getByRole('heading',{name:'Твоя библиотека 0',exact:true}).waitFor();await waitForWidgetTelemetry(page.locator('.slipi-widget-preview'));checks.push('Games page with visible widget telemetry');if(shots)await page.screenshot({path:path.join(shots,'games.png'),fullPage:true});
  await page.getByRole('navigation').getByRole('button',{name:'Прицелы',exact:true}).click();await page.locator('.sc-tile').first().waitFor();assert.ok(await page.locator('.sc-tile').count()>=125);
  await page.getByRole('spinbutton',{name:'Масштаб',exact:true}).fill('150');await page.waitForTimeout(250);assert.equal(await page.evaluate(()=>window.__hubTest.active.legacy.Display.Scale),1.5);checks.push('catalog, selection and live display scale');
  if(shots)await page.screenshot({path:path.join(shots,'catalog.png'),fullPage:true});
@@ -64,13 +79,33 @@ try{
  await first.locator('.slipi-binding button').first().click();await page.keyboard.press('F9');await page.waitForTimeout(50);assert.equal(await page.evaluate(()=>window.__hubTest.hotkeys[0].shortcut),'F9');
  await first.locator('.slipi-binding button').first().click();await page.keyboard.press('Control+Alt+k');await page.waitForTimeout(50);assert.equal(await page.evaluate(()=>window.__hubTest.hotkeys[0].shortcut),'Ctrl+Alt+KeyK');
  await first.locator('.slipi-binding button').first().click();await page.keyboard.press('Escape');await page.waitForTimeout(50);assert.equal(await page.evaluate(()=>window.__hubTest.capturing),false);await first.getByRole('button',{name:'Удалить назначение'}).click();assert.equal(await page.evaluate(()=>window.__hubTest.hotkeys[0].shortcut),'');await first.getByTitle('По умолчанию').click();checks.push('capture ], F9, modifiers; cancel, clear, restore');
- const widget=page.locator('.slipi-widget-settings');for(let i=0;i<4;i++){await widget.getByRole('button',{name:'Включить',exact:true}).click();await widget.getByRole('button',{name:'Выключить',exact:true}).click();}await widget.getByRole('button',{name:'Редактировать положение',exact:true}).click();await widget.getByRole('button',{name:'Завершить редактирование',exact:true}).click();checks.push('widget UI repeated toggle/edit flow');
- if(shots)await page.screenshot({path:path.join(shots,'settings.png'),fullPage:true});
+ assert.equal(await page.locator('.slipi-widget-settings').count(),0);await page.getByRole('navigation').getByRole('button',{name:'Игры',exact:true}).click();const widget=page.locator('.slipi-widget-settings');assert.equal(await widget.count(),1);for(let i=0;i<4;i++){await widget.getByRole('button',{name:'Включить',exact:true}).click();await widget.getByRole('button',{name:'Выключить',exact:true}).click();}await widget.getByRole('button',{name:'Редактировать положение',exact:true}).click();await widget.getByRole('button',{name:'Завершить редактирование',exact:true}).click();checks.push('widget UI repeated toggle/edit flow');
+ await waitForWidgetTelemetry(widget.locator('.slipi-widget-preview'));if(shots)await page.screenshot({path:path.join(shots,'settings.png'),fullPage:true});
  await page.getByRole('navigation').getByRole('button',{name:'Клипы',exact:true}).click();await page.locator('.clips-media-card').last().waitFor();assert.equal(await page.locator('.clips-media-card').count(),8);assert.equal(await page.locator('video').count(),0);await page.getByRole('combobox',{name:'Показывать',exact:true}).selectOption('4');await page.waitForTimeout(300);assert.equal(await page.locator('.clips-media-card').count(),4);await page.locator('.clips-media-card').first().getByRole('button',{name:/Открыть фото/}).click();assert.equal(await page.evaluate(()=>window.__hubTest.opens.length),1);checks.push('1000-file library, 8/4 visible, no eager video players, open photo');
  await page.getByRole('combobox',{name:'Источник захвата',exact:true}).selectOption('window:42');await page.getByRole('button',{name:'Начать запись',exact:true}).click();await page.getByRole('button',{name:'Остановить и сохранить',exact:true}).waitFor();assert.equal(await page.evaluate(()=>window.__hubTest.capture.sourceId),'window:42');await page.getByRole('button',{name:'Остановить и сохранить',exact:true}).click();await page.getByRole('button',{name:'Начать запись',exact:true}).waitFor();checks.push('chosen source saved, start/stop UI lifecycle');
  if(shots)await page.screenshot({path:path.join(shots,'clips.png'),fullPage:true});
  await page.setViewportSize({width:800,height:600});for(const name of ['Главная','Игры','Прицелы','Клипы','Настройки']){await page.getByRole('navigation').getByRole('button',{name,exact:true}).click();assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,name+' horizontal overflow');}
  await page.getByRole('button',{name:'Язык интерфейса',exact:true}).click();await page.getByRole('navigation').getByRole('button',{name:'Crosshair',exact:true}).click();await page.getByRole('heading',{name:'Crosshair library',exact:true}).waitFor();checks.push('800×600 all five sections, English localization');
+ // Open App's real overlay entry point; IPC remains the same deterministic mock.
+ const overlayPage=await browser.newPage({viewport:{width:640,height:160}});diagnosticPage=overlayPage;await preparePage(overlayPage,{widgetEnabled:true});await overlayPage.goto('https://slipi.test/?fps=1');
+ const overlay=overlayPage.locator('.slipi-game-widget');await waitForWidgetTelemetry(overlay);
+ const normalBox=await assertWidgetFits(overlayPage);assert.equal(normalBox.width,534);assert.equal(normalBox.height,20);assert.equal(await overlayPage.locator('nav,.slipi-widget-editor,.slipi-widget-actions').count(),0);assert.equal(await overlay.getByRole('button').count(),0);
+ assert.equal(await overlay.locator('.slipi-fps-extrema').textContent(),'↓131↑131');checks.push('real ?fps overlay: 534×20 readout strip, FPS min/max/history, no normal-mode editor');
+ if(shots)await overlay.screenshot({path:path.join(shots,'widget-overlay.png')});
+ await overlayPage.evaluate(()=>{const state=window.__hubTest;state.widgetSettings={...state.widgetSettings,cpu:false,gpu:false,ram:false,ping:false,size:16,scale:1.3,editing:true,pinned:false,theme:'glass'};state.emit('slipi-widget-settings',state.widgetSettings);});
+ await overlayPage.locator('.slipi-widget-editor').waitFor();assert.equal(await overlay.locator('.slipi-strip-metric').count(),0);assert.equal(await overlay.evaluate(el=>el.classList.contains('theme-glass')),true);await assertWidgetFits(overlayPage);
+ await overlay.locator('.slipi-telemetry-strip').dispatchEvent('pointerdown',{button:0});
+ for(const name of ['Запись / стоп','Повтор','Прицел','Открыть'])await overlay.getByRole('button',{name,exact:true}).click();
+ assert.deepEqual(await overlayPage.evaluate(()=>window.__hubTest.requests.filter(r=>r.command==='fps_widget_action').map(r=>r.args.action)),['record','replay','crosshair','main']);assert.ok(await overlayPage.evaluate(()=>window.__hubTest.calls.includes('plugin:window|start_dragging')));
+ if(shots)await overlay.screenshot({path:path.join(shots,'widget-overlay-edit.png')});
+ await overlay.getByRole('button',{name:'Закончить редактирование',exact:true}).click();await overlayPage.locator('.slipi-widget-editor').waitFor({state:'hidden'});assert.deepEqual(await overlayPage.evaluate(()=>window.__hubTest.requests.findLast(r=>r.command==='fps_widget_edit_set').args),{enabled:false});
+ await overlayPage.evaluate(()=>{const state=window.__hubTest;state.widgetSettings={...state.widgetSettings,editing:true,pinned:true,actions:false};state.emit('slipi-widget-settings',state.widgetSettings);});
+ await overlay.getByText('Положение закреплено',{exact:true}).waitFor();assert.equal(await overlay.locator('.slipi-widget-actions,.slipi-widget-drag').count(),0);await overlay.getByRole('button',{name:'Выключить виджет',exact:true}).click();
+ assert.deepEqual(await overlayPage.evaluate(()=>window.__hubTest.requests.findLast(r=>r.command==='fps_overlay_set').args),{enabled:false});assert.equal(await overlayPage.evaluate(()=>window.__hubTest.widget),false);checks.push('overlay settings event, drag, four actions, finish editing and explicit OFF false');
+ await overlayPage.evaluate(()=>{const state=window.__hubTest;state.widget=true;state.widgetSettings={...state.widgetSettings,cpu:true,gpu:true,ram:true,ping:true,size:24,scale:2.5,editing:true,actions:true};state.emit('slipi-widget-settings',state.widgetSettings);});
+ await overlayPage.setViewportSize({width:320,height:90});await overlayPage.waitForFunction(()=>{const el=document.querySelector('.slipi-game-widget'),box=el?.getBoundingClientRect();return el?.style.fontSize==='24px'&&box.width<=innerWidth+1&&box.height<=innerHeight+1;});await assertWidgetFits(overlayPage);await waitForWidgetTelemetry(overlay);
+ if(shots)await overlay.screenshot({path:path.join(shots,'widget-overlay-clamped.png')});
+ await overlayPage.setViewportSize({width:320,height:30});await overlayPage.waitForFunction(()=>document.querySelector('.slipi-game-widget').getBoundingClientRect().height<=innerHeight+1);await assertWidgetFits(overlayPage);checks.push('maximum 24px/2.5× overlay fits width- and height-clamped small viewports');
  assert.deepEqual(errors,[]);checks.push('no page or console errors');console.log(JSON.stringify({passed:true,checks,previewCalls:await page.evaluate(()=>window.__hubTest.previewCalls),maxPreview:await page.evaluate(()=>window.__hubTest.maxPreview)},null,2));
-}catch(error){console.error(JSON.stringify({errors,body:await page.locator('body').innerText(),calls:await page.evaluate(()=>window.__hubTest?.calls)},null,2));throw error;}finally{await browser.close();}
+}catch(error){console.error(JSON.stringify({errors,body:await diagnosticPage.locator('body').innerText(),calls:await diagnosticPage.evaluate(()=>window.__hubTest?.calls)},null,2));throw error;}finally{await browser.close();}
 

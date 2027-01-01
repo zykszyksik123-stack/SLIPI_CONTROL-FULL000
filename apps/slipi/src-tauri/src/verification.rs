@@ -16,6 +16,192 @@ async fn delay(seconds: u64) {
     .await;
 }
 
+async fn automatic_tick(app: &AppHandle) -> Result<ActiveGameView, String> {
+    games_auto_tick(
+        app.clone(),
+        app.state(),
+        app.state(),
+        app.state(),
+        app.state(),
+    )
+    .await
+}
+
+async fn settled_profile(app: &AppHandle, expected: Option<&str>) -> Result<ActiveGameView, String> {
+    // The visible frontend polls concurrently. A rejected overlapping scan
+    // returns its cached profile, so wait for the in-flight scan to finish.
+    let mut active = automatic_tick(app).await?;
+    for _ in 0..30 {
+        if active.game.as_deref() == expected { break; }
+        tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(100)))
+            .await.map_err(|e| e.to_string())?;
+        active = automatic_tick(app).await?;
+    }
+    Ok(active)
+}
+
+fn widget_matches_manual_intent(app: &AppHandle, enabled: bool) -> bool {
+    let settings = fps_widget_settings();
+    fps_overlay_is_enabled(app.clone()) == enabled
+        && settings.enabled == enabled
+        && settings.manual_enabled == Some(enabled)
+        && (enabled || !settings.editing)
+}
+
+async fn verify_widget_manual_intent(
+    app: &AppHandle,
+    root: &std::path::Path,
+    profile: &GameProfile,
+    results: &mut Vec<Value>,
+) -> Result<(), String> {
+    let mut automatic = profile.clone();
+    automatic.widget = true;
+    games_save(app.clone(), automatic.clone())?;
+    let active = automatic_tick(app).await?;
+    check(
+        results,
+        "automatic widget profile shown",
+        active.game.as_deref() == Some("slipi-test-game")
+            && fps_overlay_is_enabled(app.clone()),
+        "The isolated running dummy game requests the real native widget",
+    );
+
+    fps_overlay_set(app.clone(), true).await?;
+    let mut stale_on = fps_widget_settings();
+    stale_on.alpha = 181;
+    let mut remained_off = true;
+    for _ in 0..4 {
+        fps_overlay_set(app.clone(), false).await?;
+        let active = automatic_tick(app).await?;
+        remained_off &= active.game.as_deref() == Some("slipi-test-game")
+            && widget_matches_manual_intent(app, false);
+        delay(1).await;
+        let active = automatic_tick(app).await?;
+        remained_off &= active.game.as_deref() == Some("slipi-test-game")
+            && widget_matches_manual_intent(app, false);
+    }
+    check(
+        results,
+        "manual widget OFF survives automatic ticks",
+        remained_off,
+        "Four explicit OFF commands and eight game ticks over four seconds with widget automation enabled",
+    );
+
+    // Simulate profile exit/re-entry without terminating or inspecting any
+    // real game. Only the disposable profile JSON is changed.
+    games_delete(app.clone(), "slipi-test-game".into())?;
+    let absent = settled_profile(app, None).await?;
+    let off_without_profile = absent.game.is_none() && widget_matches_manual_intent(app, false);
+    games_save(app.clone(), automatic.clone())?;
+    let returned = settled_profile(app, Some("slipi-test-game")).await?;
+    check(
+        results,
+        "manual widget OFF survives profile exit and re-entry",
+        off_without_profile
+            && returned.game.as_deref() == Some("slipi-test-game")
+            && widget_matches_manual_intent(app, false),
+        "Removed and restored only the isolated widget-enabled dummy profile while its process kept running",
+    );
+
+    // A delayed appearance save can contain the old ON/edit state. It may
+    // update appearance, but must not restore that obsolete visibility.
+    fps_widget_settings_save(app.clone(), stale_on).await?;
+    restore_widget(app.clone());
+    delay(1).await;
+    automatic_tick(app).await?;
+    let persisted: Value = serde_json::from_slice(
+        &fs::read(root.join("local/SLIPI CONTROL/widget.json")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    check(
+        results,
+        "manual widget OFF survives settings reload",
+        widget_matches_manual_intent(app, false)
+            && fps_widget_settings().alpha == 181
+            && persisted["enabled"] == false
+            && persisted["manualEnabled"] == false
+            && persisted["editing"] == false,
+        "A stale ON appearance save, disk-backed settings reads and the native restore worker preserve persisted OFF; no process restart is simulated",
+    );
+
+    games_delete(app.clone(), "slipi-test-game".into())?;
+    settled_profile(app, None).await?;
+    fps_overlay_set(app.clone(), true).await?;
+    let no_profile = settled_profile(app, None).await?;
+    check(
+        results,
+        "explicit widget ON without automatic profile",
+        no_profile.game.is_none() && widget_matches_manual_intent(app, true),
+        format!("Manual ON after profile exit: game={:?}, visible={}, settings={:?}",no_profile.game,fps_overlay_is_enabled(app.clone()),fps_widget_settings()),
+    );
+    fps_overlay_set(app.clone(), false).await?;
+    games_save(app.clone(), automatic)?;
+    automatic_tick(app).await?;
+    check(
+        results,
+        "explicit widget OFF overrides automatic profile",
+        widget_matches_manual_intent(app, false),
+        "Manual OFF remains authoritative when the widget-enabled profile returns",
+    );
+    Ok(())
+}
+
+async fn verify_automatic_replay_window(
+    app: &AppHandle,
+    profile: &GameProfile,
+    results: &mut Vec<Value>,
+) -> Result<(), String> {
+    let Some(main) = app.get_webview_window("main") else {
+        check(results, "automatic replay preserves main window", false, "Main window is unavailable");
+        return Ok(());
+    };
+    clips_capture_settings_save(app.clone(), ClipCaptureSettings {
+        source_id: "screen:primary".into(),
+        minimize_on_record: true,
+    })?;
+    main.unminimize().map_err(|e| e.to_string())?;
+    main.show().map_err(|e| e.to_string())?;
+    let mut samples = vec![(main.is_visible().unwrap_or(false), main.is_minimized().unwrap_or(true))];
+    let mut automatic = profile.clone();
+    automatic.widget = true;
+    automatic.replay = true;
+    games_save(app.clone(), automatic.clone())?;
+    let started = automatic_tick(app).await;
+    let mut capture_live = clips_replay_is_enabled(app.state())?;
+    let mut tick_errors = Vec::new();
+    if let Err(error) = &started { tick_errors.push(error.clone()); }
+    samples.push((main.is_visible().unwrap_or(false), main.is_minimized().unwrap_or(true)));
+    // Check delayed frontend/game polls as well as the initial start. A replay
+    // that briefly starts and exits cannot count as a successful capture test.
+    for _ in 0..4 {
+        delay(1).await;
+        if let Err(error) = automatic_tick(app).await { tick_errors.push(error); }
+        capture_live &= clips_replay_is_enabled(app.state())?;
+        samples.push((main.is_visible().unwrap_or(false), main.is_minimized().unwrap_or(true)));
+    }
+    let preserved = samples.iter().all(|(visible, minimized)| *visible && !*minimized);
+    let detail = format!(
+        "minimizeOnRecord=true; (visible,minimized) baseline/start/four one-second ticks={samples:?}; capture remained live={capture_live}; errors={tick_errors:?}"
+    );
+    if started.is_ok() && capture_live && tick_errors.is_empty() {
+        check(results, "automatic replay preserves main window", preserved, detail);
+    } else {
+        results.push(json!({
+            "name":"automatic replay preserves main window",
+            "passed":false,
+            "status":if preserved { "blocked" } else { "failed" },
+            "detail":detail,
+        }));
+    }
+    // Stop only this process's local replay session and disable replay only in
+    // the verification profile before the existing explicit recording checks.
+    clips_replay_stop(app.state())?;
+    automatic.replay = false;
+    games_save(app.clone(), automatic)?;
+    automatic_tick(app).await?;
+    Ok(())
+}
+
 pub fn start_if_requested(app: AppHandle) {
     let args: Vec<_> = std::env::args_os().collect();
     let Some(root) = portable_root() else {
@@ -103,7 +289,7 @@ async fn run(
         replay: false,
         performance: false,
     };
-    games_save(app.clone(), profile)?;
+    games_save(app.clone(), profile.clone())?;
     let exported = games_export(app.clone())?;
     let imported = games_import(app.clone(), exported)?;
     check(
@@ -195,12 +381,14 @@ async fn run(
         gpu: false,
         ram: true,
         ping: false,
+        fps: false,
         size: 15,
         alpha: 180,
         position: 2,
         ..Default::default()
     };
     fps_widget_settings_save(app.clone(),widget).await?;
+    verify_widget_manual_intent(app, root, &profile, results).await?;
     crosshair_overlay_set(app.clone(),true,Some(design.clone())).await?;
     for _ in 0..4 {
         fps_overlay_set(app.clone(),true).await?;
@@ -253,6 +441,7 @@ async fn run(
         );
         return Ok(());
     }
+    verify_automatic_replay_window(app, &profile, results).await?;
     let file = match clips_start(app.clone(), app.state(), app.state(), Some(30), Some(8)).await {
         Ok(file) => {
             delay(3).await;

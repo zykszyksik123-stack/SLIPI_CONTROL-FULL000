@@ -45,6 +45,14 @@ fn unregister(){for id in 1..=ACTIONS.len(){let _=unsafe{UnregisterHotKey(None,i
 fn register(bindings:&[HotkeyBinding])->Result<(),String>{
     for binding in bindings{if let Some(key)=parse(&binding.shortcut)?{let id=ACTIONS.iter().position(|a|*a==binding.action).ok_or("hotkey_invalid_actions")? as i32+1;if let Err(error)=unsafe{RegisterHotKey(None,id,HOT_KEY_MODIFIERS(key.modifiers)|MOD_NOREPEAT,key.key)}{unregister();return Err(format!("hotkey_unavailable:{}:{}",binding.action,error.code().0))}}}Ok(())
 }
+fn registration_for_save(next:&[HotkeyBinding],previous:&[HotkeyBinding],paused:bool)->Result<(),String>{
+    unregister();
+    // Assignment pauses dispatch, but Windows must still check ownership before
+    // the shortcut is persisted. Otherwise a conflicting key appears to save.
+    if let Err(error)=register(next){if !paused{let _=register(previous);}return Err(error)}
+    if paused{unregister();}
+    Ok(())
+}
 fn status(value:Vec<String>){if let Ok(mut state)=STATUS.get_or_init(Default::default).lock(){*state=value}}
 #[tauri::command]pub fn hotkey_status()->Vec<String>{STATUS.get_or_init(Default::default).lock().map(|v|v.clone()).unwrap_or_default()}
 #[tauri::command]pub fn hotkey_settings()->Vec<HotkeyBinding>{SETTINGS.get_or_init(||Mutex::new(defaults())).lock().map(|v|v.clone()).unwrap_or_else(|_|defaults())}
@@ -75,7 +83,7 @@ pub fn start(app:AppHandle){
         let mut pause_until:Option<Instant>=None;let mut last_pressed=[false,false];
         loop{
             while let Ok(request)=rx.try_recv(){match request{
-                Request::Save(next,response)=>{let result=(||{validate(&next)?;unregister();if pause_until.is_none(){if let Err(error)=register(&next){let _=register(&bindings);return Err(error)}}let file=path(&app)?;let temporary=file.with_extension("json.tmp");let bytes=serde_json::to_vec_pretty(&next).map_err(|e|e.to_string())?;if let Err(error)=std::fs::write(&temporary,bytes).and_then(|_|std::fs::rename(&temporary,&file)){unregister();if pause_until.is_none(){let _=register(&bindings);}return Err(error.to_string())}bindings=next;if let Ok(mut state)=SETTINGS.get_or_init(||Mutex::new(defaults())).lock(){*state=bindings.clone()}status(vec![]);Ok(bindings.clone())})();let _=response.send(result);},
+                Request::Save(next,response)=>{let result=(||{validate(&next)?;let file=path(&app)?;let temporary=file.with_extension("json.tmp");let bytes=serde_json::to_vec_pretty(&next).map_err(|e|e.to_string())?;registration_for_save(&next,&bindings,pause_until.is_some())?;if let Err(error)=std::fs::write(&temporary,bytes).and_then(|_|std::fs::rename(&temporary,&file)){unregister();if pause_until.is_none(){let _=register(&bindings);}return Err(error.to_string())}bindings=next;if let Ok(mut state)=SETTINGS.get_or_init(||Mutex::new(defaults())).lock(){*state=bindings.clone()}status(vec![]);Ok(bindings.clone())})();let _=response.send(result);},
                 Request::Capture(active,response)=>{let result=if active==CAPTURING.load(Ordering::SeqCst){Ok(())}else if active{CAPTURING.store(true,Ordering::SeqCst);unregister();pause_until=Some(Instant::now()+Duration::from_secs(60));Ok(())}else{pause_until=None;let r=register(&bindings);CAPTURING.store(false,Ordering::SeqCst);if let Err(e)=&r{status(vec![e.clone()])}r};let _=response.send(result);}
             }}
             if pause_until.is_some_and(|deadline|Instant::now()>=deadline){pause_until=None;CAPTURING.store(false,Ordering::SeqCst);if let Err(e)=register(&bindings){status(vec![e]);}}
@@ -90,4 +98,18 @@ pub fn start(app:AppHandle){
 #[cfg(test)]mod tests{use super::*;
     #[test]fn supported_physical_and_symbol_keys(){assert_eq!(parse("]").unwrap(),parse("BracketRight").unwrap());assert_eq!(parse("F9").unwrap().unwrap().key,0x78);assert_eq!(parse("Ctrl+Alt+Shift+KeyA").unwrap().unwrap().modifiers,7);assert_eq!(parse("Digit0").unwrap().unwrap().key,0x30);assert!(parse("Ctrl+KeyA+KeyB").is_err());assert!(parse("Ctrl").is_err());}
     #[test]fn conflicts_include_aliases_and_modifier_order(){let mut v=defaults();v[0].shortcut="Ctrl+Shift+BracketRight".into();v[1].shortcut="Shift+Ctrl+]".into();assert!(validate(&v).unwrap_err().starts_with("hotkey_conflict"));v[1].shortcut=String::new();assert!(validate(&v).is_ok());}
+    #[test]fn assignment_checks_windows_conflicts_while_dispatch_is_paused(){
+        // Reserve a free combination under an unrelated registration ID on this
+        // test thread; the save path must not remove or silently accept it.
+        let function=(13..=24).find(|function|unsafe{RegisterHotKey(None,1000,HOT_KEY_MODIFIERS(15)|MOD_NOREPEAT,0x70+function-1)}.is_ok()).expect("A free test shortcut");
+        let mut previous=defaults();for binding in &mut previous{binding.shortcut.clear();}
+        let mut next=previous.clone();next[0].shortcut=format!("Ctrl+Alt+Shift+Win+F{function}");
+        let result=registration_for_save(&next,&previous,true);
+        unsafe{UnregisterHotKey(None,1000)}.unwrap();
+        assert!(result.unwrap_err().starts_with("hotkey_unavailable:record:"));
+        registration_for_save(&next,&previous,true).unwrap();
+        // Successful validation must leave dispatch paused until capture ends.
+        unsafe{RegisterHotKey(None,1000,HOT_KEY_MODIFIERS(15)|MOD_NOREPEAT,0x70+function-1)}.unwrap();
+        unsafe{UnregisterHotKey(None,1000)}.unwrap();
+    }
 }
