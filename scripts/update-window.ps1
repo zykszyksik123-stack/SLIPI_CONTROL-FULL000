@@ -3,10 +3,12 @@ param(
     [Parameter(Mandatory=$true)][string]$Transaction,
     [Parameter(Mandatory=$true)][int]$ParentPid,
     [Parameter(Mandatory=$true)][string]$Executable,
-    [ValidateSet('ru','en')][string]$Language = 'ru'
+    [ValidateSet('ru','en')][string]$Language = 'ru',
+    [switch]$Binary
 )
 $ErrorActionPreference = 'Stop'
-$transactionRoot = [IO.Path]::GetFullPath((Join-Path $ProjectRoot ('.slipi-updates\' + $Transaction)))
+$updateFolder=if($Binary){'.slipi-binary-updates\'}else{'.slipi-updates\'}
+$transactionRoot = [IO.Path]::GetFullPath((Join-Path $ProjectRoot ($updateFolder + $Transaction)))
 if ($Transaction -notmatch '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$') { throw 'Invalid transaction' }
 if ([IO.Path]::GetFullPath($PSScriptRoot) -ine (Join-Path $transactionRoot 'bootstrap')) { throw 'Invalid updater location' }
 $labels = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'update-ui.json') -Raw -Encoding UTF8 | ConvertFrom-Json).$Language
@@ -46,7 +48,12 @@ $log.Add_Click({
 $window.Add_ContentRendered({
     try {
         $info=New-Object Diagnostics.ProcessStartInfo
-        $info.FileName='node.exe'; $info.Arguments='"'+(Join-Path $PSScriptRoot 'update-runner.mjs')+'"'
+        if($Binary) {
+            $info.FileName='powershell.exe'
+            $info.Arguments='-NoProfile -ExecutionPolicy Bypass -File "'+(Join-Path $PSScriptRoot 'binary-update.ps1')+'" -Mode Apply -Root "'+$ProjectRoot+'" -Transaction '+$Transaction
+        } else {
+            $info.FileName='node.exe'; $info.Arguments='"'+(Join-Path $PSScriptRoot 'update-runner.mjs')+'"'
+        }
         $info.WorkingDirectory=$ProjectRoot; $info.UseShellExecute=$false; $info.CreateNoWindow=$true
         $info.EnvironmentVariables['SLIPI_UPDATE_ROOT']=$ProjectRoot
         $info.EnvironmentVariables['SLIPI_UPDATE_TRANSACTION']=$Transaction

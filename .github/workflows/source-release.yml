@@ -1,11 +1,11 @@
-name: Source ZIP release
+name: Windows EXE and source release
 on:
   push:
     tags: ['v*.*.*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing version tag, for example v0.3.2'
+        description: 'Existing version tag, for example v0.3.3'
         required: true
 permissions:
   contents: write
@@ -13,10 +13,10 @@ jobs:
   release:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -36,6 +36,9 @@ jobs:
       - name: Validate native updater window
         shell: powershell
         run: powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File tests/validate-update-window.ps1
+      - name: Test Windows executable updater
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/binary-update.test.ps1
       - name: Install frontend dependencies
         working-directory: apps/slipi
         run: npm ci
@@ -55,12 +58,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Update UI test failed' }
       - name: Test and validate native code
         run: cargo test --locked --release -p slipi-control
-      - name: Build native code for validation
+      - name: Build Windows executable
         run: cargo build --locked --release -p slipi-control
       - name: Create ZIP and file manifest
         shell: pwsh
         run: node scripts/source-update.mjs pack --out "$env:RUNNER_TEMP/source-release" --version "$env:RELEASE_VERSION"
-      - name: Publish source assets
+      - name: Create ready-to-run Windows package
+        shell: pwsh
+        run: |
+          node scripts/windows-release.mjs --exe target/release/slipi-control.exe --out "$env:RUNNER_TEMP/source-release" --version "$env:RELEASE_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/validate-windows-package.ps1 -Directory "$env:RUNNER_TEMP/source-release" -Version "$env:RELEASE_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows package verification failed' }
+      - name: Attach downloads to Actions page
+        uses: actions/upload-artifact@v4
+        with:
+          name: SLIPI_CONTROL-${{ env.RELEASE_VERSION }}-windows-x64
+          path: |
+            ${{ runner.temp }}/source-release/SLIPI_CONTROL-${{ env.RELEASE_VERSION }}-windows-x64.exe
+            ${{ runner.temp }}/source-release/SLIPI_CONTROL-${{ env.RELEASE_VERSION }}-windows-x64.zip
+          if-no-files-found: error
+      - name: Publish Windows and source assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,8 +86,32 @@ jobs:
         run: |
           gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes --title "SLIPI CONTROL $env:RELEASE_VERSION"
+            gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes --title "SLIPI CONTROL $env:RELEASE_VERSION"
             if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
           }
-          gh release upload $env:RELEASE_TAG "$env:RUNNER_TEMP/source-release/SLIPI_CONTROL-$env:RELEASE_VERSION-source.zip" "$env:RUNNER_TEMP/source-release/latest-source.json" --repo $env:GITHUB_REPOSITORY
+          $assets = @(
+            "$env:RUNNER_TEMP/source-release/SLIPI_CONTROL-$env:RELEASE_VERSION-source.zip",
+            "$env:RUNNER_TEMP/source-release/latest-source.json",
+            "$env:RUNNER_TEMP/source-release/SLIPI_CONTROL-$env:RELEASE_VERSION-windows-x64.zip",
+            "$env:RUNNER_TEMP/source-release/SLIPI_CONTROL-$env:RELEASE_VERSION-windows-x64.exe",
+            "$env:RUNNER_TEMP/source-release/latest-windows.json"
+          )
+          gh release upload $env:RELEASE_TAG @assets --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'Asset upload failed (existing assets are not overwritten)' }
+          gh release edit $env:RELEASE_TAG --draft=false --latest --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
+      - name: Verify published update with the production Windows downloader
+        shell: powershell
+        run: |
+          $smokeRoot = Join-Path $env:RUNNER_TEMP 'slipi-download-check'
+          New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+          $testExe = Join-Path $smokeRoot 'SLIPI_CONTROL.exe'
+          Copy-Item -LiteralPath 'target/release/slipi-control.exe' -Destination $testExe
+          $env:SLIPI_UPDATE_ARGS = '[]'
+          $verified = $false
+          foreach ($attempt in 1..3) {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/binary-update.ps1 -Mode Prepare -Root $smokeRoot -Repository $env:GITHUB_REPOSITORY -CurrentVersion 0.0.0 -Version $env:RELEASE_VERSION -ParentPid $PID -Executable $testExe
+            if ($LASTEXITCODE -eq 0) { $verified = $true; break }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $verified) { throw 'Production downloader could not verify the published Windows update' }

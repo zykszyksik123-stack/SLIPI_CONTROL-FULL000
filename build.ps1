@@ -6,6 +6,8 @@ $updaterTests = @(Get-ChildItem -LiteralPath (Join-Path $projectRoot 'tests') -F
 if ($LASTEXITCODE -ne 0) { throw 'Source updater tests failed' }
 & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'tests\validate-update-window.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'Updater window validation failed' }
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'tests\binary-update.test.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'Windows executable updater tests failed' }
 Push-Location (Join-Path $projectRoot 'apps\slipi')
 try {
     if (-not $SkipInstall) {
