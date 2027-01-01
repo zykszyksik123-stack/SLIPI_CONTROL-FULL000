@@ -115,6 +115,7 @@ struct CaptureSession {
     progress_thread: Option<JoinHandle<()>>,
     restore_main: Option<AppHandle>,
     finalize_path: Option<(PathBuf, PathBuf)>,
+    event_app: Option<AppHandle>,
     stopped: bool,
 }
 
@@ -122,6 +123,7 @@ impl CaptureSession {
     fn stop(&mut self) -> Result<(), String> {
         if self.stopped { return Ok(()); }
         self.stopped = true;
+        let completed_clip = self.finalize_path.as_ref().map(|(_, destination)| destination.to_string_lossy().into_owned());
         // Without loopback stdin carries FFmpeg's quit command; with loopback EOF ends the audio stream.
         if let Some(mut stdin) = self.child.stdin.take() { let _ = stdin.write_all(b"q\n"); }
         if let Some(stop) = self.loopback_stop.take() {
@@ -155,6 +157,7 @@ impl CaptureSession {
             if status.success() { Ok(()) } else { Err(format!("FFmpeg stopped with {status}: {}", capture_error(&self.error_log))) }
         })();
         if let Some(app) = self.restore_main.take() { restore_recording_window(&app); let _ = app.emit("slipi-clips-changed", ()); }
+        if result.is_ok() && let Some(app) = self.event_app.take() { crate::session::record_event(&app, "record-stop", "Recording saved", completed_clip); crate::media::apply_retention(&app); }
         result
     }
 }
@@ -177,6 +180,7 @@ struct ReplaySession {
     seconds: u32,
     fps: u32,
     bitrate_mbps: u32,
+    started: Instant,
 }
 
 impl Drop for ReplayState {
@@ -203,6 +207,8 @@ impl Drop for RecorderState {
 pub struct GameRuntime {
     active: Mutex<Option<ActiveGame>>,
     ticking: AtomicBool,
+    last_scan: Mutex<Option<Instant>>,
+    shutting_down: AtomicBool,
 }
 
 // Only one process scan/transition may own the automatic resources at a time.
@@ -213,10 +219,20 @@ impl Drop for GameTickGuard<'_> {
 }
 impl GameRuntime {
     fn begin_tick(&self) -> Option<GameTickGuard<'_>> {
-        self.ticking.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok().map(|_| GameTickGuard(&self.ticking))
+        if self.shutting_down.load(Ordering::Acquire){return None}
+        let guard=self.ticking.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok().map(|_| GameTickGuard(&self.ticking))?;
+        if self.shutting_down.load(Ordering::Acquire){drop(guard);None}else{Some(guard)}
     }
 }
+
+pub fn games_prepare_exit(app:&AppHandle)->Result<(),String>{
+    let runtime=app.state::<GameRuntime>();runtime.shutting_down.store(true,Ordering::Release);
+    let deadline=Instant::now()+Duration::from_secs(35);
+    while runtime.ticking.load(Ordering::Acquire){if Instant::now()>=deadline{return Err("A game profile transition is still finishing".into())}thread::sleep(Duration::from_millis(20));}
+    Ok(())
+}
+pub fn games_cancel_exit(app:&AppHandle){app.state::<GameRuntime>().shutting_down.store(false,Ordering::Release);}
 
 #[derive(Default)]
 pub struct FpsRuntime {
@@ -281,13 +297,12 @@ impl Drop for GameRuntime {
 struct ActiveGame {
     game: String,
     title: String,
-    crosshair: bool,
-    widget: bool,
-    replay: bool,
-    performance: bool,
-    owns_overlay: bool,
     owns_replay: bool,
     previous_power: Option<String>,
+    fingerprint: String,
+    pids: Vec<u32>,
+    previous_overlay: bool,
+    capture_pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -297,8 +312,8 @@ pub struct ActiveGameView {
     pub title: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct GameProfile {
     #[serde(alias = "Game")]
     pub game: String,
@@ -314,7 +329,24 @@ pub struct GameProfile {
     pub replay: bool,
     #[serde(alias = "Performance")]
     pub performance: bool,
+    pub crosshair_id: Option<String>,
+    pub capture: Option<GameCaptureProfile>,
+    pub process_names: Vec<String>,
+    pub launcher: String,
+    pub launch_id: String,
+    pub monitor_fps: bool,
+    pub install_dir: String,
+    pub executable_candidates: Vec<String>,
+    pub detection_confidence: String,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all="camelCase",default)]
+pub struct GameCaptureProfile {
+    pub fps:u32,pub bitrate_mbps:u32,pub replay_seconds:u32,pub source_id:String,
+    pub system_enabled:bool,pub microphone_enabled:bool,pub system_device:String,pub microphone_device:String,
+}
+impl Default for GameCaptureProfile{fn default()->Self{Self{fps:60,bitrate_mbps:12,replay_seconds:30,source_id:"game:active".into(),system_enabled:true,microphone_enabled:false,system_device:String::new(),microphone_device:String::new()}}}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -406,7 +438,7 @@ pub struct ClipAudioSettings {
     pub microphone_device: String,
 }
 
-pub const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI --disable-gpu";
+pub const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI";
 pub fn webview_data_dir(app: &AppHandle) -> PathBuf {
     portable_root()
         .map(|root| root.join("webview2"))
@@ -431,13 +463,13 @@ pub fn portable_root() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn local_app_data() -> Option<std::ffi::OsString> {
+pub(crate) fn local_app_data() -> Option<std::ffi::OsString> {
     portable_root()
         .map(|root| root.join("local").into_os_string())
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
 }
 
-fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let path = match portable_root() {
         Some(root) => root.join("app"),
         None => app.path().app_data_dir().map_err(|e| e.to_string())?,
@@ -522,12 +554,72 @@ fn validated_game_exe(value: &str) -> Result<PathBuf, String> {
     Ok(file)
 }
 
+fn validate_profile(profile:&mut GameProfile)->Result<(),String>{
+    if profile.process_names.len()>32{return Err("Use at most 32 process aliases".into())}
+    profile.process_names=profile.process_names.iter().map(|s|normalized_process(s)).collect::<Result<_,_>>()?;
+    profile.process_names.sort_by_key(|s|s.to_ascii_lowercase());profile.process_names.dedup_by(|a,b|a.eq_ignore_ascii_case(b));
+    if !["","manual","steam","epic","launcher"].contains(&profile.launcher.as_str()){return Err("Unknown game launcher".into())}
+    if profile.title.len()>500||profile.exe.len()>32_000||profile.install_dir.len()>32_000||profile.launch_id.len()>500{return Err("Profile field is too long".into())}
+    if let Some(c)=profile.capture.as_mut(){
+        if !(24..=120).contains(&c.fps)||!(4..=40).contains(&c.bitrate_mbps)||!(15..=300).contains(&c.replay_seconds){return Err("Capture profile: FPS 24–120, bitrate 4–40 Mbps, replay 15–300 seconds".into())}
+        if c.source_id.len()>1000||c.system_device.len()>1000||c.microphone_device.len()>1000{return Err("Capture profile field is too long".into())}
+        c.source_id=c.source_id.trim().to_owned();
+    }
+    // Discovery candidates are hints, never a command line.
+    profile.executable_candidates.truncate(20);Ok(())
+}
+
+fn matching_game_pids(profile:&GameProfile,processes:&[crate::discovery::RunningProcess])->Vec<u32>{
+    let normalize=|p:&Path|p.to_string_lossy().trim_start_matches("\\\\?\\").replace('/',"\\").to_ascii_lowercase();
+    let exe=Path::new(&profile.exe).canonicalize().ok().map(|p|normalize(&p));
+    let install=Path::new(&profile.install_dir).canonicalize().ok().map(|p|format!("{}\\",normalize(&p).trim_end_matches('\\')));
+    processes.iter().filter(|p|{
+        let named=p.name.eq_ignore_ascii_case(&profile.game)||profile.process_names.iter().any(|n|p.name.eq_ignore_ascii_case(n));
+        if let Some(path)=p.path.as_ref(){
+            let candidate=normalize(Path::new(path));
+            if exe.as_ref().is_some_and(|e|&candidate==e){return true}
+            // An install directory is authoritative for launcher → real game
+            // handoff. Helpers are filtered when collecting the inventory.
+            if install.as_ref().is_some_and(|dir|candidate.starts_with(dir))&&!crate::discovery::is_helper(&p.name){return true}
+            if exe.is_some()&&!profile.exe.is_empty()&&profile.process_names.is_empty(){return false}
+        }
+        named
+    }).map(|p|p.pid).collect()
+}
+
+fn apply_game_capture(app:&AppHandle,config:&GameCaptureProfile,pids:&[u32])->Result<(),String>{
+    if app.state::<RecorderState>().0.lock().map_err(|_|"Recorder state unavailable")?.is_some()||app.state::<ReplayState>().0.lock().map_err(|_|"Replay state unavailable")?.is_some(){return Err("Existing manual capture kept its current settings".into())}
+    let sources=clips_capture_sources(app.clone())?;
+    let source_id=if config.source_id=="game:active"{
+        use windows::Win32::{Foundation::HWND,UI::WindowsAndMessaging::GetWindowThreadProcessId};
+        sources.iter().filter(|s|s.kind=="window").filter(|s|{
+            let Some(value)=s.id.strip_prefix("window:").and_then(|s|usize::from_str_radix(s,16).ok())else{return false};let mut pid=0;
+            // SAFETY: a window handle obtained by the capture inventory, with
+            // a valid output pointer. Closed windows simply return no PID.
+            unsafe{GetWindowThreadProcessId(HWND(value as *mut _),Some(&mut pid));}pids.contains(&pid)
+        }).max_by_key(|s|i64::from(s.width)*i64::from(s.height)).map(|s|s.id.clone()).ok_or("GAME_WINDOW_UNAVAILABLE")?
+    }else{config.source_id.clone()};
+    if !sources.iter().any(|s|s.id==source_id){return Err("CAPTURE_SOURCE_UNAVAILABLE".into())}
+    // Empty folder leaves the portable/default library location untouched.
+    clips_settings_save(app.clone(),ClipSettings{fps:config.fps,bitrate_mbps:config.bitrate_mbps,replay_seconds:config.replay_seconds,folder:String::new()})?;
+    clips_audio_settings_save(ClipAudioSettings{system_enabled:config.system_enabled,microphone_enabled:config.microphone_enabled,system_device:config.system_device.clone(),microphone_device:config.microphone_device.clone()})?;
+    clips_capture_settings_save(app.clone(),ClipCaptureSettings{source_id,minimize_on_record:clips_capture_settings(app.clone())?.minimize_on_record})?;Ok(())
+}
+
 #[tauri::command]
 pub fn games_launch(app: AppHandle, game: String) -> Result<(), String> {
     let profile = games_list(app)?
         .into_iter()
         .find(|item| item.game.eq_ignore_ascii_case(&game))
         .ok_or("Game profile not found")?;
+    if profile.launcher == "steam" && !profile.launch_id.is_empty() {
+        if !profile.launch_id.bytes().all(|b|b.is_ascii_digit()) { return Err("Invalid Steam app id".into()); }
+        return norbanner_shell::launcher::open(&format!("steam://rungameid/{}",profile.launch_id)).map_err(|e|e.to_string());
+    }
+    if profile.launcher == "epic" && !profile.launch_id.is_empty() {
+        if !profile.launch_id.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'_'|':')){return Err("Invalid Epic app id".into())}
+        return norbanner_shell::launcher::open(&format!("com.epicgames.launcher://apps/{}?action=launch&silent=true",profile.launch_id)).map_err(|e|e.to_string());
+    }
     let file = validated_game_exe(&profile.exe)?;
     Command::new(&file)
         .current_dir(file.parent().ok_or("Game folder not found")?)
@@ -544,6 +636,7 @@ pub fn games_save(app: AppHandle, mut profile: GameProfile) -> Result<Vec<GamePr
     profile.game = normalized_process(&profile.game)?;
     profile.title = profile.title.trim().to_owned();
     profile.exe = profile.exe.trim().to_owned();
+    validate_profile(&mut profile)?;
     let path = profiles_path(&app)?;
     let mut profiles: Vec<GameProfile> = if path.exists() {
         read_json(&path)?
@@ -605,6 +698,7 @@ pub fn games_import(app: AppHandle, contents: String) -> Result<Vec<GameProfile>
         item.game = normalized_process(&item.game)?;
         item.title = item.title.trim().to_owned();
         item.exe = item.exe.trim().to_owned();
+        validate_profile(&mut item)?;
         if item.game.is_empty() {
             continue;
         }
@@ -648,24 +742,6 @@ pub fn games_delete(app: AppHandle, game: String) -> Result<Vec<GameProfile>, St
 }
 
 #[tauri::command]
-pub fn games_running() -> Result<Vec<String>, String> {
-    let output = hidden_command("tasklist.exe")
-        .args(["/FO", "CSV", "/NH"])
-        .output()
-        .map_err(|e| format!("Could not query running processes: {e}"))?;
-    if !output.status.success() {
-        return Err("Windows tasklist returned an error".into());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Ok(text
-        .lines()
-        .filter_map(|line| line.strip_prefix('"')?.split('"').next())
-        .filter_map(|name| name.strip_suffix(".exe"))
-        .map(str::to_owned)
-        .collect())
-}
-
-#[tauri::command]
 pub async fn games_auto_tick(
     app: AppHandle,
     runtime: State<'_, GameRuntime>,
@@ -681,42 +757,40 @@ pub async fn games_auto_tick(
             title: active.as_ref().map(|active| active.title.clone()),
         });
     };
-    // Process enumeration starts tasklist and waits for it. Keep that work off
-    // the IPC executor, including when several frontend polls arrive together.
+    // Native Toolhelp enumeration is cached and never spawns tasklist. No
+    // polling at all is needed when the library has no configured profiles.
+    if runtime.last_scan.lock().map_err(|_|"Game scan state unavailable")?.is_some_and(|at|at.elapsed()<Duration::from_secs(3)) {
+        let active=runtime.active.lock().map_err(|_|"Game runtime unavailable")?;
+        return Ok(ActiveGameView{game:active.as_ref().map(|a|a.game.clone()),title:active.as_ref().map(|a|a.title.clone())});
+    }
+    *runtime.last_scan.lock().map_err(|_|"Game scan state unavailable")?=Some(Instant::now());
     let scan_app = app.clone();
     let (profiles, running) = tauri::async_runtime::spawn_blocking(move || {
-        Ok::<_, String>((games_list(scan_app)?, games_running()?))
+        let profiles=games_list(scan_app)?;
+        let running=if profiles.is_empty(){Vec::new()}else{crate::discovery::process_inventory()?};
+        Ok::<_, String>((profiles,running))
     }).await.map_err(|error| error.to_string())??;
+    let previous = runtime.active.lock().map_err(|_| "Game runtime unavailable")?.clone();
     let next = profiles
         .iter()
-        .find(|profile| {
-            running
-                .iter()
-                .any(|process| process.eq_ignore_ascii_case(&profile.game))
-        })
+        .filter(|profile|!matching_game_pids(profile,&running).is_empty())
+        .min_by_key(|profile|!previous.as_ref().is_some_and(|a|a.game.eq_ignore_ascii_case(&profile.game)))
         .cloned();
-    let previous = runtime
-        .active
-        .lock()
-        .map_err(|_| "Game runtime unavailable")?
-        .clone();
-    if previous.as_ref().map(|active| {
-        (
-            &active.game,
-            active.crosshair,
-            active.widget,
-            active.replay,
-            active.performance,
-        )
-    }) == next.as_ref().map(|profile| {
-        (
-            &profile.game,
-            profile.crosshair,
-            profile.widget,
-            profile.replay,
-            profile.performance,
-        )
-    }) {
+    let fingerprint=next.as_ref().map(|p|serde_json::to_string(p).unwrap_or_default());
+    if previous.as_ref().map(|a|&a.fingerprint)==fingerprint.as_ref() {
+        if let Some(profile)=next.as_ref(){
+            let pids=matching_game_pids(profile,&running);crate::session::update_pids(pids.clone());
+            if let Some(active)=runtime.active.lock().map_err(|_|"Game runtime unavailable")?.as_mut(){active.pids=pids.clone();}
+            if previous.as_ref().is_some_and(|a|a.capture_pending){
+                if let Some(config)=profile.capture.as_ref(){if apply_game_capture(&app,config,&pids).is_ok(){
+                    let owns_replay=if profile.replay{match clips_replay_start_automatic(app.clone()).await{Ok(owned)=>owned,Err(error)=>{crate::session::record_event(&app,"capture_error",&error,None);false}}}else{false};
+                    if let Some(active)=runtime.active.lock().map_err(|_|"Game runtime unavailable")?.as_mut(){active.capture_pending=false;active.owns_replay=owns_replay;}
+                    crate::session::record_event(&app,"capture_ready","Game window and profile capture settings applied",None);
+                }}
+            }
+            let save_app=app.clone();let gpu=profile.monitor_fps||(fps_overlay_is_enabled(app.clone())&&fps_widget_settings().gpu);
+            tauri::async_runtime::spawn_blocking(move||{crate::session::sample_system(gpu);crate::session::checkpoint(&save_app,false)}).await.map_err(|e|e.to_string())??;
+        }
         return Ok(ActiveGameView {
             game: next.as_ref().map(|profile| profile.game.clone()),
             title: next.as_ref().map(|profile| profile.title.clone()),
@@ -724,18 +798,14 @@ pub async fn games_auto_tick(
     }
 
     if let Some(active) = previous {
-        if active.owns_overlay {
-            crosshair_overlay_set(app.clone(), false, None).await?;
-        }
         if active.owns_replay {
             let stop_app = app.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || clips_replay_stop(stop_app.state())).await;
         }
-        if let Some(plan) = active.previous_power {
-            let _ = tauri::async_runtime::spawn_blocking(move || hidden_command("powercfg.exe")
-                .args(["/setactive", &plan])
-                .status()).await;
-        }
+        let restore_app=app.clone();
+        tauri::async_runtime::spawn_blocking(move||{crate::session::finish(&restore_app,"Game closed or profile changed")?;crate::session::restore_settings(&restore_app)}).await.map_err(|e|e.to_string())??;
+        crosshair_overlay_set(app.clone(),active.previous_overlay,crosshair_active(app.clone())?).await?;
+        *runtime.active.lock().map_err(|_|"Game runtime unavailable")?=None;
     }
 
     // Profile visibility is transient. It must never write the user's manual
@@ -743,52 +813,44 @@ pub async fn games_auto_tick(
     widget_auto_set(app.clone(), next.as_ref().is_some_and(|profile| profile.widget)).await?;
     let mut next_active = None;
     if let Some(profile) = &next {
-        let owns_overlay = profile.crosshair && !crosshair_overlay_is_enabled(app.clone());
-        if owns_overlay {
-            crosshair_overlay_set(app.clone(), true, None).await?;
+        let pids=matching_game_pids(profile,&running);
+        let previous_overlay=crosshair_overlay_is_enabled(app.clone());
+        let power_snapshot=if profile.performance{Some(crate::session::current_power())}else{None};
+        let previous_power=power_snapshot.as_ref().and_then(|r|r.as_ref().ok().cloned());
+        // Persist originals first. A crash at any subsequent await can be
+        // repaired during the next setup, before another game is detected.
+        crate::session::prepare_settings(&app,previous_power.clone(),profile.capture.is_some(),profile.crosshair&&profile.crosshair_id.is_some())?;
+        if let Err(error)=crate::session::begin(&app,profile,pids.clone()){let _=crate::session::restore_settings(&app);return Err(error)}
+        if let Some(Err(error))=power_snapshot{crate::session::record_event(&app,"profile_error",&error,None);}
+        let capture_pending=if let Some(config)=profile.capture.as_ref(){match apply_game_capture(&app,config,&pids){Ok(())=>false,Err(error)=>{crate::session::record_event(&app,"profile_error",&error,None);true}}}else{false};
+        let design=if let Some(id)=profile.crosshair_id.as_ref(){crosshairs_list(app.clone()).unwrap_or_default().into_iter().chain(crosshairs_catalog().unwrap_or_default().into_iter()).find(|d|&d.id==id)}else{None};
+        if profile.crosshair_id.is_some()&&design.is_none(){crate::session::record_event(&app,"profile_error","Selected crosshair is unavailable",None);}
+        if profile.crosshair&&(profile.crosshair_id.is_none()||design.is_some()) {
+            if let Err(error)=crosshair_overlay_set(app.clone(), true, design).await{crate::session::record_event(&app,"profile_error",&error,None);}
         }
-        let owns_replay = if profile.replay {
+        let owns_replay = if profile.replay&&!capture_pending {
             // The capture worker checks ownership under CAPTURE_OPERATION;
             // the IPC executor never waits on a long-lived capture mutex.
-            clips_replay_start_automatic(app.clone()).await?
+            match clips_replay_start_automatic(app.clone()).await{Ok(owned)=>owned,Err(error)=>{crate::session::record_event(&app,"capture_error",&error,None);false}}
         } else {
             false
         };
-        let previous_power = if profile.performance {
-            tauri::async_runtime::spawn_blocking(move || {
-            let output = hidden_command("powercfg.exe")
-                .arg("/getactivescheme")
-                .output()
-                .ok();
-            let current = output.and_then(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .split_whitespace()
-                    .find(|word| {
-                        word.len() == 36 && word.chars().filter(|c| *c == '-').count() == 4
-                    })
-                    .map(str::to_owned)
-            });
-            let _ = hidden_command("powercfg.exe")
-                .args(["/setactive", "SCHEME_MIN"])
-                .status();
-            current
-            }).await.map_err(|error| error.to_string())?
-        } else {
-            None
-        };
+        if previous_power.is_some(){if let Err(error)=crate::session::performance_power(){crate::session::record_event(&app,"profile_error",&error,None);}}
+        if profile.monitor_fps{if let Err(error)=start_fps(&app.state::<FpsRuntime>()){crate::session::provider_error(Some(error));}}
         next_active = Some(ActiveGame {
             game: profile.game.clone(),
             title: profile.title.clone(),
-            crosshair: profile.crosshair,
-            widget: profile.widget,
-            replay: profile.replay,
-            performance: profile.performance,
-            owns_overlay,
             owns_replay,
             previous_power,
+            fingerprint:fingerprint.clone().unwrap_or_default(),
+            pids,
+            previous_overlay,
+            capture_pending,
         });
     }
     *runtime.active.lock().map_err(|_| "Game runtime unavailable")? = next_active;
+    if !next.as_ref().is_some_and(|p|p.monitor_fps)&&!fps_overlay_is_enabled(app.clone()){stop_fps(&app.state::<FpsRuntime>());}
+    let _=app.emit("slipi-sessions-changed",());
     Ok(ActiveGameView {
         game: next.as_ref().map(|profile| profile.game.clone()),
         title: next.as_ref().map(|profile| profile.title.clone()),
@@ -1153,7 +1215,7 @@ pub fn crosshair_overlay_is_enabled(app: AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-fn clip_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn clip_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let legacy = local_app_data()
         .map(PathBuf::from)
         .map(|path| path.join("SLIPI CONTROL"));
@@ -1377,7 +1439,8 @@ pub fn clips_capture_settings(app: AppHandle) -> Result<ClipCaptureSettings, Str
 
 #[tauri::command]
 pub fn clips_capture_settings_save(app: AppHandle, settings: ClipCaptureSettings) -> Result<ClipCaptureSettings, String> {
-    if !clips_capture_sources(app.clone())?.iter().any(|source| source.id == settings.source_id) {
+    let sources = clips_capture_sources(app.clone())?;
+    if !sources.iter().any(|source| source.id == settings.source_id) && region_source(&settings.source_id, &sources).is_none() {
         return Err("CAPTURE_SOURCE_UNAVAILABLE".into());
     }
     write_json(&data_dir(&app)?.join("capture-source.json"), &settings)?;
@@ -1422,14 +1485,24 @@ pub fn clips_capture_sources(app: AppHandle) -> Result<Vec<ClipCaptureSource>, S
 
 fn selected_capture_source(app: &AppHandle) -> Result<ClipCaptureSource, String> {
     let id = clips_capture_settings(app.clone())?.source_id;
-    clips_capture_sources(app.clone())?.into_iter().find(|source| source.id == id).ok_or_else(|| "CAPTURE_SOURCE_UNAVAILABLE".into())
+    let sources = clips_capture_sources(app.clone())?;
+    region_source(&id, &sources).or_else(|| sources.into_iter().find(|source| source.id == id)).ok_or_else(|| "CAPTURE_SOURCE_UNAVAILABLE".into())
+}
+
+fn region_source(id: &str, sources: &[ClipCaptureSource]) -> Option<ClipCaptureSource> {
+    let values = id.strip_prefix("region:")?.split(',').map(str::parse::<i32>).collect::<Result<Vec<_>, _>>().ok()?;
+    let [x, y, width, height] = values.as_slice() else { return None; };
+    if *width < 64 || *height < 64 || *width > 16384 || *height > 16384 { return None; }
+    let right = x.checked_add(*width)?; let bottom = y.checked_add(*height)?;
+    if !sources.iter().any(|screen| screen.kind == "screen" && *x >= screen.x && *y >= screen.y && right <= screen.x.saturating_add(screen.width) && bottom <= screen.y.saturating_add(screen.height)) { return None; }
+    Some(ClipCaptureSource { id: id.into(), title: "Region".into(), kind: "region".into(), x: *x, y: *y, width: *width, height: *height })
 }
 
 #[derive(Clone, Copy)]
 enum CaptureStartOrigin { Explicit, Automatic }
 
 fn capture_should_minimize(origin: CaptureStartOrigin, source_kind: &str, preference: bool) -> bool {
-    matches!(origin, CaptureStartOrigin::Explicit) && source_kind == "screen" && preference
+    matches!(origin, CaptureStartOrigin::Explicit) && matches!(source_kind, "screen" | "region") && preference
 }
 
 fn minimize_recording_window(app: &AppHandle, source: &ClipCaptureSource, origin: CaptureStartOrigin) -> Result<bool, String> {
@@ -1452,7 +1525,7 @@ fn restore_recording_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") { let _ = window.unminimize(); let _ = window.show(); }
 }
 
-fn ffmpeg_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn ffmpeg_path(app: &AppHandle) -> Result<PathBuf, String> {
     let sibling = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name("ffmpeg.exe");
@@ -1724,8 +1797,10 @@ fn clips_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Option<u32
     )
     .map_err(|e| { if minimized { restore_recording_window(app); } format!("Could not start recording: {e}") })?;
     let mut capture = capture;
+    capture.event_app = Some(app.clone());
     if minimized { capture.restore_main = Some(app.clone()); }
     *active = Some(capture);
+    crate::session::record_event(app, "record-start", &source.title, None);
     let _ = app.emit("slipi-clips-changed", ());
     Ok(file.to_string_lossy().into_owned())
 }
@@ -1942,6 +2017,7 @@ fn spawn_capture(
         progress_thread: Some(progress_thread),
         restore_main: None,
         finalize_path: pending.map(|path| (path, output.to_path_buf())),
+        event_app: None,
         stopped: false,
     })
 }
@@ -2116,7 +2192,7 @@ fn append_capture_video_input(command: &mut Command, fps: &str, source: Option<&
         return;
     }
     command.args(["-f", "gdigrab", "-framerate"]).arg(fps);
-    if let Some(source) = source.filter(|source| source.kind == "screen") {
+    if let Some(source) = source.filter(|source| matches!(source.kind.as_str(), "screen" | "region")) {
         command.args(["-offset_x", &source.x.to_string(), "-offset_y", &source.y.to_string(), "-video_size", &format!("{}x{}", source.width, source.height)]);
     }
     let video_source = source.filter(|source| source.kind == "window").and_then(|source| source.id.strip_prefix("window:")).and_then(|id| usize::from_str_radix(id, 16).ok()).map(|handle| format!("hwnd={handle}"));
@@ -2201,7 +2277,9 @@ fn clips_replay_start_inner(app: &AppHandle, fps: Option<u32>, bitrate_mbps: Opt
         seconds,
         fps,
         bitrate_mbps,
+        started: Instant::now(),
     });
+    crate::session::record_event(app, "replay-start", &source.title, None);
     let _ = app.emit("slipi-clips-changed", ());
     Ok(true)
 }
@@ -2226,6 +2304,19 @@ pub fn clips_replay_is_enabled(state: State<'_, ReplayState>) -> Result<bool, St
     let ended = active.as_mut().is_some_and(|session| !matches!(session.capture.child.try_wait(), Ok(None)));
     if ended && let Some(mut replay) = active.take() { let _ = replay.capture.stop(); }
     Ok(active.is_some())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayStatus { enabled: bool, available_seconds: f64, target_seconds: u32 }
+
+#[tauri::command]
+pub fn clips_replay_status(state: State<'_, ReplayState>) -> Result<ReplayStatus, String> {
+    let active = state.0.lock().map_err(|_| "Replay state unavailable")?;
+    Ok(match active.as_ref() {
+        Some(session) => ReplayStatus { enabled: true, available_seconds: session.started.elapsed().as_secs_f64().min(session.seconds as f64), target_seconds: session.seconds },
+        None => ReplayStatus { enabled: false, available_seconds: 0.0, target_seconds: 30 },
+    })
 }
 
 #[tauri::command]
@@ -2259,12 +2350,7 @@ pub fn clips_replay_save(app: AppHandle, state: State<'_, ReplayState>) -> Resul
                 .and_then(|meta| meta.modified())
                 .unwrap_or(UNIX_EPOCH)
         });
-        if segments.len() < replay.seconds.div_ceil(5) as usize {
-            return Err(
-                "Replay buffer is still filling. Wait until it has captured the selected duration."
-                    .into(),
-            );
-        }
+        if segments.is_empty() { return Err("Replay buffer has no available frames yet".into()); }
         let lines = segments
             .iter()
             .map(|path| {
@@ -2290,18 +2376,17 @@ pub fn clips_replay_save(app: AppHandle, state: State<'_, ReplayState>) -> Resul
         let mut probe = hidden_command(&ffmpeg);
         probe.args(["-hide_banner", "-i"]).arg(&joined).args(["-t", "0", "-f", "null", "-"]);
         let (_, detail) = run_media_command(probe, &log, Duration::from_secs(12))?;
-        if parse_media_duration(&detail).is_none_or(|duration| duration + 0.1 < replay.seconds as f64) {
-            return Err("Replay buffer is still filling. Wait until it has captured the selected duration.".into());
-        }
+        let available = parse_media_duration(&detail).filter(|duration| *duration >= 0.1).ok_or("Replay buffer has no available frames yet")?;
+        let export_seconds = available.min(replay.seconds as f64);
         let output = clip_dir(&app)?.join(format!("SLIPI_replay_{}.mp4", chrono_stamp()));
         let pending = output.with_extension("mp4.exporting");
         let mut export = hidden_command(&ffmpeg);
         export.args(["-y", "-hide_banner", "-loglevel", "error", "-sseof"])
-            .arg(format!("-{}", replay.seconds))
+            .arg(format!("-{export_seconds:.3}"))
             .arg("-i")
             .arg(&joined)
             .args(["-t"])
-            .arg(replay.seconds.to_string())
+            .arg(format!("{export_seconds:.3}"))
             .args([
                 "-map",
                 "0:v:0",
@@ -2350,6 +2435,7 @@ pub fn clips_replay_save(app: AppHandle, state: State<'_, ReplayState>) -> Resul
             return Err(format!("Replay export ended, but the buffer could not restart: {error}.{detail}"));
         }
     }
+    if let Ok(path) = &result { crate::session::record_event(&app, "replay-save", "Replay saved", Some(path.clone())); crate::media::apply_retention(&app); }
     result
 }
 
@@ -2365,17 +2451,17 @@ pub fn clips_stop(state: State<'_, RecorderState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn clips_stop_async(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || { let result = clips_stop(app.state()); let _ = app.emit("slipi-clips-changed", ()); result }).await.map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || { let result = clips_stop(app.state()); if result.is_ok() { crate::media::apply_retention(&app); } let _ = app.emit("slipi-clips-changed", ()); result }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn clips_replay_stop_async(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || { let result = clips_replay_stop(app.state()); let _ = app.emit("slipi-clips-changed", ()); result }).await.map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || { let result = clips_replay_stop(app.state()); if result.is_ok() { crate::session::record_event(&app, "replay-stop", "Replay stopped", None); } let _ = app.emit("slipi-clips-changed", ()); result }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn clips_replay_save_async(app: AppHandle) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || { let result = clips_replay_save(app.clone(), app.state()); let _ = app.emit("slipi-clips-changed", ()); result }).await.map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || { let result = clips_replay_save(app.clone(), app.state()); if result.is_ok() { crate::media::apply_retention(&app); } let _ = app.emit("slipi-clips-changed", ()); result }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -2396,7 +2482,7 @@ pub fn clips_open(app: AppHandle, path: String) -> Result<(), String> {
     norbanner_shell::launcher::open(&candidate.to_string_lossy()).map_err(|e| e.to_string())
 }
 
-fn checked_clip_path(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
+pub(crate) fn checked_clip_path(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
     let folder = clip_dir(app)?
         .canonicalize()
         .map_err(|error| error.to_string())?;
@@ -2519,7 +2605,8 @@ pub fn clips_rename(app: AppHandle, path: String, name: String) -> Result<(), St
     if destination.exists() && destination != candidate {
         return Err("A clip with this name already exists".into());
     }
-    fs::rename(candidate, destination).map_err(|error| error.to_string())
+    fs::rename(&candidate, &destination).map_err(|error| error.to_string())?;
+    crate::media::metadata_renamed(&app, &candidate, &destination)
 }
 
 #[tauri::command]
@@ -2544,6 +2631,17 @@ fn presentmon_path() -> Result<PathBuf, String> {
         }
     }
     Err("PresentMon.exe is required for live FPS. Put it beside SLIPI CONTROL or in %LOCALAPPDATA%\\SLIPI CONTROL.".into())
+}
+
+fn presentmon_cells(line:&str)->Vec<String>{
+    let mut cells=Vec::new();let mut field=String::new();let mut quoted=false;let mut chars=line.trim_end_matches(['\r','\n']).chars().peekable();
+    while let Some(c)=chars.next(){match c{'"' if quoted&&chars.peek()==Some(&'"')=>{field.push('"');chars.next();},'"'=>quoted=!quoted,',' if !quoted=>{cells.push(field.trim().to_owned());field.clear();},_=>field.push(c)}}
+    cells.push(field.trim().to_owned());cells
+}
+
+#[cfg(test)]mod presentmon_csv_tests{
+    use super::*;
+    #[test]fn quoted_names_do_not_shift_frame_columns(){assert_eq!(presentmon_cells("\"Game, Deluxe.exe\",123,16.67"),vec!["Game, Deluxe.exe","123","16.67"]);assert_eq!(presentmon_cells("\"a\"\"b\",1"),vec!["a\"b","1"]);}
 }
 
 fn start_fps(state: &FpsRuntime) -> Result<(), String> {
@@ -2576,26 +2674,24 @@ fn start_fps(state: &FpsRuntime) -> Result<(), String> {
         let mut pid_column = None;
         let mut time_column = None;
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            let cells: Vec<_> = line
-                .trim_end()
-                .split(',')
-                .map(|cell| cell.trim_matches('"').trim())
-                .collect();
-            if pid_column.is_none() {
+            let cells=presentmon_cells(&line);
+            if pid_column.is_none() || time_column.is_none() {
                 pid_column = cells
                     .iter()
                     .position(|cell| cell.eq_ignore_ascii_case("ProcessID"));
                 time_column = cells.iter().position(|cell| {
                     cell.eq_ignore_ascii_case("MsBetweenPresents")
                         || cell.eq_ignore_ascii_case("FrameTime")
+                        || cell.eq_ignore_ascii_case("CPUFrameTime")
                 });
             } else if let (Some(pi), Some(ti)) = (pid_column, time_column)
-                && cells.len() > ti
+                && cells.len() > ti.max(pi)
                 && let (Ok(pid), Ok(ms)) = (cells[pi].parse::<u32>(), cells[ti].parse::<f64>())
-                && ms > 0.0
+                && ms.is_finite() && ms > 0.0
                 && ms < 10_000.0
                 && let Ok(mut queue) = frames.lock()
             {
+                crate::session::record_frame(pid,ms);
                 queue.push_back((pid, ms, Instant::now()));
                 while queue
                     .front()
@@ -2614,26 +2710,9 @@ fn start_fps(state: &FpsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-fn tasklist_processes() -> Result<Vec<(String, u32)>, String> {
-    let output = hidden_command("tasklist.exe")
-        .args(["/FO", "CSV", "/NH"])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    Ok(text
-        .lines()
-        .filter_map(|line| {
-            let cells: Vec<_> = line.trim_matches('"').split("\",\"").collect();
-            Some((
-                cells
-                    .first()?
-                    .trim_matches('"')
-                    .strip_suffix(".exe")?
-                    .to_owned(),
-                cells.get(1)?.trim_matches('"').parse::<u32>().ok()?,
-            ))
-        })
-        .collect())
+fn stop_fps(state:&FpsRuntime){
+    if let Ok(mut slot)=state.child.lock(){if let Some(mut p)=slot.take(){let _=p.kill();let _=p.wait();}}
+    if let Ok(mut frames)=state.frames.lock(){frames.clear();}
 }
 
 
@@ -2736,7 +2815,8 @@ fn place_widget(app:&AppHandle,window:&tauri::WebviewWindow,settings:&FpsWidgetS
 // races a close/create cycle, and play mode is always click-through.
 fn widget_render_locked(app:&AppHandle,settings:&FpsWidgetSettings)->Result<(),String>{
     let enabled=widget_enabled(settings,WIDGET_REQUESTS.automatic.load(Ordering::Acquire),WIDGET_REQUESTS.manual_override());
-    if !enabled||!settings.fps{
+    let session_fps=crate::session::wants_fps();
+    if (!enabled||!settings.fps)&&!session_fps{
         let fps=app.state::<FpsRuntime>();
         if let Ok(mut slot)=fps.child.lock(){if let Some(mut process)=slot.take(){let _=process.kill();let _=process.wait();}}
         if let Ok(mut frames)=fps.frames.lock(){frames.clear();}
@@ -2834,20 +2914,15 @@ fn fps_current_blocking(
     if !fps_widget_settings().fps {
         return Ok(None);
     }
-    let name = game
+    let pids = game
         .active
         .lock()
         .map_err(|_| "Game runtime unavailable")?
         .as_ref()
-        .map(|active| active.game.to_ascii_lowercase());
-    let Some(name) = name else {
+        .map(|active| active.pids.clone());
+    let Some(pids) = pids else {
         return Ok(None);
     };
-    let pids: Vec<_> = tasklist_processes()?
-        .into_iter()
-        .filter(|(process, _)| process.eq_ignore_ascii_case(&name))
-        .map(|(_, pid)| pid)
-        .collect();
     let frames = fps.frames.lock().map_err(|_| "FPS samples unavailable")?;
     let recent: Vec<_> = frames
         .iter()
@@ -2871,32 +2946,35 @@ pub struct FpsWidgetStats {
     pub ping_ms: Option<u32>,
 }
 
-fn fps_widget_stats_blocking() -> FpsWidgetStats {
+pub(crate) fn cached_gpu_reading()->(Option<f64>,Option<f64>){
+    static CACHE:Mutex<Option<(Instant,(Option<f64>,Option<f64>))>>=Mutex::new(None);
+    let Ok(mut cache)=CACHE.lock()else{return(None,None)};
+    if let Some((at,values))=cache.as_ref(){if at.elapsed()<Duration::from_secs(10){return *values}}
+    let result=(||{
+        let mut child=hidden_command("nvidia-smi.exe").args(["--query-gpu=utilization.gpu,temperature.gpu","--format=csv,noheader,nounits"]).stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null()).spawn().ok()?;
+        if !wait_media_process(&mut child,Duration::from_millis(1500)).ok()?.success(){return None}
+        let mut text=String::new();child.stdout.take()?.take(16*1024).read_to_string(&mut text).ok()?;
+        let row=text.lines().next()?;let mut cells=row.split(',').map(|s|s.trim().parse::<f64>().ok().filter(|v|v.is_finite()));
+        Some((cells.next().flatten().filter(|v|(0.0..=100.0).contains(v)),cells.next().flatten().filter(|v|(-30.0..=150.0).contains(v))))
+    })().unwrap_or((None,None));*cache=Some((Instant::now(),result));result
+}
+
+fn fps_widget_stats_blocking(app:&AppHandle) -> FpsWidgetStats {
+    static CACHE:Mutex<Option<(Instant,FpsWidgetStats)>>=Mutex::new(None);
+    if !fps_overlay_is_enabled(app.clone()){return FpsWidgetStats{gpu_percent:None,ping_ms:None}}
     let settings = fps_widget_settings();
-    let gpu_percent = settings.gpu.then(|| hidden_command("nvidia-smi.exe")
-        .args([
-            "--query-gpu=utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .next()
-                .and_then(|line| line.trim().parse::<u32>().ok())
-        })).flatten();
+    if let Ok(cache)=CACHE.lock(){if let Some((at,stats))=cache.as_ref(){if at.elapsed()<Duration::from_secs(10){return FpsWidgetStats{gpu_percent:if settings.gpu{stats.gpu_percent}else{None},ping_ms:if settings.ping{stats.ping_ms}else{None}}}}}
+    let gpu_percent = if settings.gpu{cached_gpu_reading().0.map(|v|v.round()as u32)}else{None};
     let ping_ms = settings.ping.then(|| hidden_command("ping.exe")
         .args(["-n", "1", "-w", "700", "1.1.1.1"])
         .output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| parse_ping_latency(&output.stdout))).flatten();
-    FpsWidgetStats {
+    let result=FpsWidgetStats {
         gpu_percent,
         ping_ms,
-    }
+    };if let Ok(mut cache)=CACHE.lock(){*cache=Some((Instant::now(),result.clone()));}result
 }
 
 fn parse_ping_latency(output: &[u8]) -> Option<u32> {
@@ -2915,7 +2993,7 @@ fn parse_ping_latency(output: &[u8]) -> Option<u32> {
 }
 
 #[tauri::command]
-pub async fn fps_widget_stats()->Result<FpsWidgetStats,String>{tauri::async_runtime::spawn_blocking(fps_widget_stats_blocking).await.map_err(|e|e.to_string())}
+pub async fn fps_widget_stats(app:AppHandle)->Result<FpsWidgetStats,String>{tauri::async_runtime::spawn_blocking(move||fps_widget_stats_blocking(&app)).await.map_err(|e|e.to_string())}
 
 fn legacy_setting(name: &str, fallback: &str) -> String {
     let Some(local) = local_app_data() else {
@@ -2955,6 +3033,18 @@ fn chrono_stamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_region_must_fit_one_monitor_and_uses_physical_offsets() {
+        let screen=ClipCaptureSource{id:"screen:-1920,0".into(),title:"Left".into(),kind:"screen".into(),x:-1920,y:0,width:1920,height:1080};
+        let sources=vec![screen];
+        let valid=region_source("region:-1800,100,640,480",&sources).unwrap();
+        assert_eq!((valid.x,valid.y,valid.width,valid.height),(-1800,100,640,480));
+        for id in ["region:0,0,640,480","region:-1800,100,1,480","region:-1800,100,2147483647,480","region:NaN,0,640,480","region:-100,0,640,480"] { assert!(region_source(id,&sources).is_none(),"{id}"); }
+        let command=capture_command_source(PathBuf::from("ffmpeg.exe"),&[],false,"30","8M",Path::new("clip.mp4"),false,None,None,Some(&valid));
+        let args=command.get_args().map(|arg|arg.to_string_lossy()).collect::<Vec<_>>();
+        assert!(args.windows(2).any(|args|args==["-offset_x","-1800"]));
+        assert!(args.windows(2).any(|args|args==["-video_size","640x480"]));
+    }
     #[test]
     fn game_tick_guard_rejects_overlapping_scans_and_releases_after_failure() {
         let runtime = Arc::new(GameRuntime::default());

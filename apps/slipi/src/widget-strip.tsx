@@ -3,7 +3,7 @@ import {fpsHistory,metricWidths,widgetKeys,type WidgetConfig,type WidgetReadings
 
 export function WidgetStrip({settings,readings,history,language="ru"}:{settings:WidgetConfig;readings:WidgetReadings;history:Array<number|null>;language?:"ru"|"en"}) {
   const samples=fpsHistory(history),ru=language==="ru";
-  const number=(value:number|null)=>value===null||!Number.isFinite(value)?"—":String(Math.round(value));
+  const number=(value:number|null)=>value===null||!Number.isFinite(value)?"NA":String(Math.round(value));
   return <div className="slipi-telemetry-strip" style={{"--widget-unit":settings.size/12} as CSSProperties} aria-label={ru?"Показатели системы":"System readings"}>
     {settings.fps?<div className="slipi-strip-fps" style={{width:metricWidths.fps*settings.size/12}}>
       <b className="slipi-strip-label">FPS</b><span>{number(readings.fps)}</span>

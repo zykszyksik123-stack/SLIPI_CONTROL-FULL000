@@ -1,10 +1,3 @@
-//! Shared Windows services used by the Gaming Hub.
-
-pub mod elevation;
+//! Small Windows services used by SLIPI CONTROL.
 pub mod launcher;
-pub mod log;
-pub mod power;
-pub mod shell_link;
 pub mod sysinfo;
-pub mod system;
-pub mod tracker;

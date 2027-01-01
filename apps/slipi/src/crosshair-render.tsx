@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 
 export type CrosshairDesign = {
   id: string; name: string; category?: string; favorite?: boolean; builtIn?: boolean; legacy?: unknown;
@@ -14,9 +14,13 @@ export type CrosshairAnimation = { Enabled: boolean; Duration: number; Trigger: 
 export const animatedProperties = ["FillColor", "FillOpacity", "FillBlur", "OutlineColor", "OutlineOpacity", "OutlineWidth", "OutlineBlur", "Length", "Thickness", "Gap", "Radius", "Size", "Rotation", "X", "Y", "Scale", "Rounding"] as const;
 export const defaultAnimation = (): CrosshairAnimation => ({ Enabled: false, Duration: 300, Trigger: "fire", Activation: "hold", Release: "reset", Loop: false, Tracks: [] });
 export const legacyOf = (design: CrosshairDesign): Record<string, unknown> => design.legacy && typeof design.legacy === "object" && !Array.isArray(design.legacy) ? design.legacy as Record<string, unknown> : {};
+// Designs are immutable. Parse and validate tracks once per edit, never per frame.
+const animationCache = new WeakMap<CrosshairDesign, CrosshairAnimation>();
+const idleAnimation=defaultAnimation();
 export function crosshairAnimation(design: CrosshairDesign): CrosshairAnimation {
+  const cached=animationCache.get(design);if(cached)return cached;
   const value=legacyOf(design).Animation;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return defaultAnimation();
+  if (!value || typeof value !== "object" || Array.isArray(value)) return idleAnimation;
   const raw=value as Record<string, unknown>, fallback=defaultAnimation();
   const duration=Math.max(50, Math.min(60000, Number(raw.Duration) || 300));
   const tracks:CrosshairTrack[]=Array.isArray(raw.Tracks) ? raw.Tracks.slice(0,128).flatMap((entry):CrosshairTrack[]=>{
@@ -33,14 +37,16 @@ export function crosshairAnimation(design: CrosshairDesign): CrosshairAnimation 
     // The last keyframe at a given instant wins deterministically.
     return [{Layer:index,Property:property,Keyframes:[...new Map(keyframes.map(frame=>[frame.Time,frame])).values()]}];
   }) : [];
-  return {Enabled:raw.Enabled===true,Duration:duration,Trigger:["fire","aim","auto"].includes(String(raw.Trigger))?raw.Trigger as CrosshairAnimation["Trigger"]:fallback.Trigger,Activation:raw.Activation==="press"?"press":"hold",Release:["reset","pause","reverse"].includes(String(raw.Release))?raw.Release as CrosshairAnimation["Release"]:"reset",Loop:raw.Loop===true,Tracks:tracks};
+  const result:CrosshairAnimation={Enabled:raw.Enabled===true,Duration:duration,Trigger:["fire","aim","auto"].includes(String(raw.Trigger))?raw.Trigger as CrosshairAnimation["Trigger"]:fallback.Trigger,Activation:raw.Activation==="press"?"press":"hold",Release:["reset","pause","reverse"].includes(String(raw.Release))?raw.Release as CrosshairAnimation["Release"]:"reset",Loop:raw.Loop===true,Tracks:tracks};
+  animationCache.set(design,result);return result;
 }
 export function setCrosshairAnimation(design:CrosshairDesign, animation:CrosshairAnimation):CrosshairDesign { return {...design,legacy:{...legacyOf(design),Animation:animation}}; }
 export function interpolateKeyframes(frames:CrosshairKeyframe[],time:number):AnimationValue|undefined {
   if(!frames.length)return undefined;
   if(time<=frames[0].Time)return frames[0].Value;
   if(time>=frames[frames.length-1].Time)return frames[frames.length-1].Value;
-  const right=frames.findIndex(frame=>frame.Time>=time),a=frames[right-1],b=frames[right],ratio=(time-a.Time)/(b.Time-a.Time);
+  let left=1,right=frames.length-1;while(left<right){const mid=(left+right)>>>1;if(frames[mid].Time<time)left=mid+1;else right=mid;}
+  const a=frames[left-1],b=frames[left],ratio=(time-a.Time)/(b.Time-a.Time);
   if(typeof a.Value==="number"&&typeof b.Value==="number")return a.Value+(b.Value-a.Value)*ratio;
   if(typeof a.Value==="string"&&typeof b.Value==="string") {
     const from=parseInt(a.Value.slice(1),16),to=parseInt(b.Value.slice(1),16);
@@ -51,8 +57,8 @@ export function interpolateKeyframes(frames:CrosshairKeyframe[],time:number):Ani
 export function sampleCrosshairAnimation(design:CrosshairDesign,time:number):CrosshairDesign {
   const animation=crosshairAnimation(design);
   if(!animation.Enabled||!animation.Tracks.length)return design;
-  const layers=layersOf(design).map(layer=>({...layer}));
-  for(const track of animation.Tracks){const value=interpolateKeyframes(track.Keyframes,Math.max(0,Math.min(animation.Duration,time)));if(layers[track.Layer]&&value!==undefined)layers[track.Layer][track.Property]=value;}
+  const layers=[...layersOf(design)],copied=new Set<number>();
+  for(const track of animation.Tracks){const value=interpolateKeyframes(track.Keyframes,Math.max(0,Math.min(animation.Duration,time)));if(layers[track.Layer]&&value!==undefined){if(!copied.has(track.Layer)){layers[track.Layer]={...layers[track.Layer]};copied.add(track.Layer);}layers[track.Layer][track.Property]=value;}}
   return {...design,legacy:{...legacyOf(design),Layers:layers}};
 }
 const number = (l: Layer, key: string, fallback: number) => { const n = Number(l[key] ?? fallback); return Number.isFinite(n) ? n : fallback; };
@@ -81,7 +87,12 @@ function fromSpec(spec: string, color: string): Layer[] {
   });
 }
 
+const layerCache=new WeakMap<CrosshairDesign,Layer[]>();
 function layersOf(design: CrosshairDesign): Layer[] {
+  const cached=layerCache.get(design);if(cached)return cached;
+  const result=readLayers(design);layerCache.set(design,result);return result;
+}
+function readLayers(design: CrosshairDesign): Layer[] {
   const legacy = design.legacy && typeof design.legacy === "object" ? design.legacy as Record<string, unknown> : null;
   if (Array.isArray(legacy?.Layers)) return legacy.Layers.filter((item): item is Layer => !!item && typeof item === "object");
   if (typeof legacy?.spec === "string") return fromSpec(legacy.spec, design.color);
@@ -115,6 +126,69 @@ export function moveCrosshairLayer(design:CrosshairDesign,from:number,to:number)
   return {...design,legacy:{...base,Layers:order.map(i=>layers[i]),...(base.Animation?{Animation:{...animation,Tracks:animation.Tracks.map(track=>({...track,Layer:order.indexOf(track.Layer)})).filter(track=>track.Layer>=0)}}:{})}};
 }
 
+/** One immutable edit for an entire selection; locked layers always stay put. */
+export function transformCrosshairLayers(design:CrosshairDesign,selection:number[],operation:{x?:number;y?:number;scale?:number;align?:"x"|"y";mirror?:"x"|"y"}):CrosshairDesign {
+  const source=layersOf(design),selected=[...new Set(selection)].filter(i=>source[i]&&source[i].Locked!==true);if(!selected.length)return design;
+  const cx=selected.reduce((sum,i)=>sum+number(source[i],"X",0),0)/selected.length,cy=selected.reduce((sum,i)=>sum+number(source[i],"Y",0),0)/selected.length;
+  const factor=Math.max(.05,Math.min(20,operation.scale??1));
+  const layers=source.map((layer,i)=>{if(!selected.includes(i))return layer;let x=number(layer,"X",0),y=number(layer,"Y",0);const patch:Layer={};
+    if(operation.align==="x")x=cx;if(operation.align==="y")y=cy;
+    if(operation.scale!==undefined){x=cx+(x-cx)*factor;y=cy+(y-cy)*factor;patch.Scale=Math.max(.01,Math.min(20,number(layer,"Scale",1)*factor));}
+    if(operation.mirror==="x"){x=2*cx-x;patch.FlipX=!bool(layer,"FlipX",false);}if(operation.mirror==="y"){y=2*cy-y;patch.FlipY=!bool(layer,"FlipY",false);}
+    return {...layer,...patch,X:Math.max(-500,Math.min(500,x+(operation.x??0))),Y:Math.max(-500,Math.min(500,y+(operation.y??0)))};
+  });
+  const base=legacyOf(design),animation=crosshairAnimation(design);
+  const tracks=animation.Tracks.map(track=>{
+    if(!selected.includes(track.Layer)||!["X","Y","Scale"].includes(track.Property))return track;
+    return {...track,Keyframes:track.Keyframes.map(frame=>{if(typeof frame.Value!=="number")return frame;let value=frame.Value;
+      if(track.Property==="Scale"){if(operation.scale!==undefined)value=Math.max(.01,Math.min(20,value*factor));}
+      else{const axis=track.Property==="X"?"x":"y",center=axis==="x"?cx:cy,original=number(source[track.Layer],track.Property,0);
+        if(operation.align===axis)value+=center-original;if(operation.scale!==undefined)value=center+(value-center)*factor;if(operation.mirror===axis)value=2*center-value;value=Math.max(-500,Math.min(500,value+(axis==="x"?operation.x??0:operation.y??0)));}
+      return {...frame,Value:value};})};
+  });
+  return {...design,legacy:{...base,Layers:layers,...(base.Animation?{Animation:{...animation,Tracks:tracks}}:{})}};
+}
+export function groupCrosshairLayers(design:CrosshairDesign,selection:number[],group?:{id:string;name:string}):CrosshairDesign {
+  const source=layersOf(design);return {...design,legacy:{...legacyOf(design),Layers:source.map((layer,i)=>selection.includes(i)&&layer.Locked!==true?{...layer,GroupId:group?.id??"",GroupName:group?.name??""}:layer)}};
+}
+export function crosshairLayerSelection(design:CrosshairDesign,index:number):number[] {
+  const layers=layersOf(design),group=layers[index]?.GroupId;return group?layers.flatMap((layer,i)=>layer.GroupId===group?[i]:[]):layers[index]?[index]:[];
+}
+export function removeCrosshairLayers(design:CrosshairDesign,selection:number[]):CrosshairDesign {
+  return [...new Set(selection)].sort((a,b)=>b-a).reduce((current,index)=>removeCrosshairLayer(current,index),design);
+}
+export function reorderCrosshairLayers(design:CrosshairDesign,selection:number[],to:number):CrosshairDesign {
+  const layers=layersOf(design),moving=layers.flatMap((layer,i)=>selection.includes(i)&&layer.Locked!==true?[i]:[]);if(!moving.length)return design;
+  const order=layers.map((_,i)=>i).filter(i=>!moving.includes(i));order.splice(Math.max(0,Math.min(order.length,to)),0,...moving);
+  if(order.every((i,index)=>i===index))return design;
+  const base=legacyOf(design),animation=crosshairAnimation(design);
+  return {...design,legacy:{...base,Layers:order.map(i=>layers[i]),...(base.Animation?{Animation:{...animation,Tracks:animation.Tracks.map(track=>({...track,Layer:order.indexOf(track.Layer)}))}}:{})}};
+}
+
+/** Self-contained, compressed exchange code. No upload or external service. */
+export async function encodeCrosshairCode(design:CrosshairDesign):Promise<string> {
+  const compact={n:design.name,c:design.category,k:design.kind,o:design.color,s:design.size,t:design.thickness,g:design.gap,d:design.dot,p:design.pixels,l:design.legacy};
+  const bytes=new TextEncoder().encode(JSON.stringify(compact));if(bytes.length>2_097_152)throw Error("crosshair_code_too_large");
+  const compressed=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate"))).arrayBuffer());
+  let binary="";for(const byte of compressed)binary+=String.fromCharCode(byte);
+  const code="SLIPI1:"+btoa(binary).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+  if(code.length>131_072)throw Error("crosshair_code_too_large");return code;
+}
+export async function decodeCrosshairCode(code:string):Promise<CrosshairDesign> {
+  const value=code.trim();if(!/^SLIPI1:[A-Za-z0-9_-]+$/.test(value)||value.length>131_072)throw Error("crosshair_code_invalid");
+  const binary=atob(value.slice(7).replace(/-/g,"+").replace(/_/g,"/")),bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));
+  const reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate")).getReader();
+  const chunks:Uint8Array[]=[];let size=0;
+  try{for(;;){const result=await reader.read();if(result.done)break;size+=result.value.byteLength;if(size>2_097_152)throw Error("crosshair_code_too_large");chunks.push(result.value);}}finally{await reader.cancel();}
+  const data=new Uint8Array(size);let offset=0;for(const chunk of chunks){data.set(chunk,offset);offset+=chunk.length;}
+  const raw=JSON.parse(new TextDecoder().decode(data)) as Record<string,unknown>;
+  if(!raw||typeof raw!=="object"||typeof raw.n!=="string"||!raw.n.trim()||raw.n.length>120||typeof raw.o!=="string"||!/^#[0-9a-f]{6}$/i.test(raw.o))throw Error("crosshair_code_invalid");
+  const legacy=raw.l&&typeof raw.l==="object"&&!Array.isArray(raw.l)?raw.l as Record<string,unknown>:undefined;
+  if(legacy&&Array.isArray(legacy.Layers)&&(legacy.Layers.length>128||legacy.Layers.some(layer=>!layer||typeof layer!=="object"||Array.isArray(layer)||(Array.isArray(layer.Points)&&layer.Points.length>512))))throw Error("crosshair_code_invalid");
+  const pixels=Array.isArray(raw.p)?raw.p:[];if(pixels.length>4096||!pixels.every(p=>Array.isArray(p)&&p.length===2&&p.every(v=>typeof v==="number"&&Number.isFinite(v)&&Math.abs(v)<=512)))throw Error("crosshair_code_invalid");
+  return {id:`saved-${crypto.randomUUID()}`,name:raw.n,category:typeof raw.c==="string"?raw.c.slice(0,80):"Cross",kind:typeof raw.k==="string"?raw.k:"cross",color:raw.o,size:Math.round(Math.max(1,Math.min(255,Number(raw.s)||16))),thickness:Math.round(Math.max(1,Math.min(255,Number(raw.t)||2))),gap:Math.round(Math.max(0,Math.min(255,Number(raw.g)||0))),dot:raw.d===true,pixels:pixels as [number,number][],legacy,builtIn:false,favorite:false};
+}
+
 function polygon(points: [number,number][]) { return points.map(([x,y],i)=>`${i?"L":"M"}${x},${y}`).join(" ")+" Z"; }
 function LayerShape({ layer, designColor, pass="fill" }: { layer: Layer; designColor: string; pass?:"fill"|"outline" }): ReactNode {
   const raw = layer.Type; const type = typeof raw === "number" ? (typeNames[raw] || "Cross") : String(raw || "Cross");
@@ -141,42 +215,60 @@ function LayerShape({ layer, designColor, pass="fill" }: { layer: Layer; designC
   return <g opacity={opacity} style={{filter:blur>0?`blur(${blur}px)`:undefined}}>{shapes}</g>;
 }
 
-export function useCrosshairAnimationTime(design:CrosshairDesign,animate:boolean) {
-  const [time,setTime]=useState(0),key=JSON.stringify(crosshairAnimation(design));
+export class CrosshairPlayback {
+  time=0;running=false;pressed=false;direction=1;
+  constructor(readonly animation:CrosshairAnimation,start=0){this.time=Math.max(0,Math.min(animation.Duration,start));}
+  trigger(pressed:boolean){
+    if(pressed){if(this.pressed)return;this.pressed=true;this.direction=1;if(this.animation.Activation==="press"||this.time>=this.animation.Duration)this.time=0;this.running=true;}
+    else{this.pressed=false;if(this.animation.Activation!=="hold")return;if(this.animation.Release==="reverse"){this.direction=-1;this.running=this.time>0;}else{this.running=false;if(this.animation.Release==="reset")this.time=0;}}
+  }
+  advance(elapsed:number){
+    if(!this.running)return this.time;
+    this.time+=Math.max(0,elapsed)*this.direction;
+    if(this.direction>0&&this.time>=this.animation.Duration){if(this.animation.Loop&&(this.animation.Trigger==="auto"||this.pressed||this.animation.Activation==="press"))this.time%=this.animation.Duration;else{this.time=this.animation.Duration;this.running=false;}}
+    if(this.direction<0&&this.time<=0){this.time=0;this.running=false;}
+    return this.time;
+  }
+}
+type PlaybackOptions={time:number;playing:boolean;onFrame?:(time:number)=>void;onFinish?:(time:number)=>void};
+export function useCrosshairAnimationTime(design:CrosshairDesign,animate:boolean,manual?:PlaybackOptions) {
+  const [time,setTime]=useState(manual?.time??0),animation=useMemo(()=>animate?crosshairAnimation(design):idleAnimation,[design,animate]);
+  const start=manual?.time??0,playing=manual?.playing,onFrame=manual?.onFrame,onFinish=manual?.onFinish,isManual=!!manual;
   useEffect(()=>{
-    const animation=JSON.parse(key) as CrosshairAnimation;
-    setTime(0);
+    const clock=new CrosshairPlayback(animation,start);setTime(start);
     if(!animate||!animation.Enabled||!animation.Tracks.length)return;
-    let frame=0,previous=0,current=0,direction=1,playing=false,pressed=false,disposed=false;
+    let frame=0,previous=performance.now(),disposed=false;
+    const publish=()=>{setTime(clock.time);onFrame?.(clock.time);};
     const tick=(now:number)=>{
-      if(disposed||!playing)return;
-      const elapsed=previous?Math.min(100,now-previous):0;previous=now;
-      if(document.visibilityState!=="hidden"){
-        current+=elapsed*direction;
-        if(direction>0&&current>=animation.Duration){if(animation.Loop&&(animation.Trigger==="auto"||pressed||animation.Activation==="press"))current%=animation.Duration;else {current=animation.Duration;playing=false;}}
-        if(direction<0&&current<=0){current=0;playing=false;}
-        setTime(current);
-      }
-      if(playing)frame=requestAnimationFrame(tick);
+      frame=0;if(disposed||!clock.running||document.visibilityState==="hidden")return;
+      // Cap to 60 paints/sec even on 240 Hz displays. No work while idle/hidden.
+      if(now-previous>=15){clock.advance(now-previous);previous=now;publish();}
+      if(clock.running)frame=requestAnimationFrame(tick);else onFinish?.(clock.time);
     };
-    const play=()=>{if(!playing){playing=true;previous=0;frame=requestAnimationFrame(tick);}};
-    const event=(value:Event)=>{
-      const detail=(value as CustomEvent<{trigger:string;pressed:boolean}>).detail;
-      if(!detail||detail.trigger!==animation.Trigger)return;
-      if(detail.pressed){if(pressed)return;pressed=true;direction=1;if(animation.Activation==="press"||current>=animation.Duration)current=0;play();}
-      else {pressed=false;if(animation.Activation!=="hold")return;if(animation.Release==="reverse"){direction=-1;play();}else {playing=false;cancelAnimationFrame(frame);if(animation.Release==="reset"){current=0;setTime(0);}}}
+    const schedule=()=>{if(!frame&&clock.running&&document.visibilityState!=="hidden"){previous=performance.now();frame=requestAnimationFrame(tick);}};
+    const event=(value:Event)=>{if(isManual)return;const detail=(value as CustomEvent<{trigger:string;pressed:boolean}>).detail;if(!detail||detail.trigger!==animation.Trigger)return;
+      // Account for the time since the last frame before changing direction.
+      if(clock.running){clock.advance(performance.now()-previous);previous=performance.now();}
+      clock.trigger(detail.pressed);publish();if(clock.running)schedule();else{cancelAnimationFrame(frame);frame=0;}
     };
-    if(animation.Trigger==="auto")play();
-    window.addEventListener("slipi-crosshair-trigger",event);
-    return()=>{disposed=true;playing=false;cancelAnimationFrame(frame);window.removeEventListener("slipi-crosshair-trigger",event);};
-  },[key,animate]);
+    const visibility=()=>{cancelAnimationFrame(frame);frame=0;if(document.visibilityState!=="hidden")schedule();};
+    const blur=()=>{if(!isManual&&animation.Trigger!=="auto"){clock.trigger(false);publish();if(!clock.running){cancelAnimationFrame(frame);frame=0;}}};
+    clock.running=isManual?playing===true:animation.Trigger==="auto";if(isManual)clock.pressed=true;schedule();
+    window.addEventListener("slipi-crosshair-trigger",event);window.addEventListener("blur",blur);document.addEventListener("visibilitychange",visibility);
+    return()=>{disposed=true;cancelAnimationFrame(frame);window.removeEventListener("slipi-crosshair-trigger",event);window.removeEventListener("blur",blur);document.removeEventListener("visibilitychange",visibility);};
+  },[animation,animate,start,playing,isManual,onFrame,onFinish]);
   return time;
 }
 
-export function CrosshairParts({ design, animate=false, timeMs }: { design: CrosshairDesign; animate?:boolean; timeMs?:number }) {
+const RenderLayer=memo(function RenderLayer({source,mask,designColor}:{source:Layer;mask:string;designColor:string}){
+  const layer=mask.toLowerCase()!=="#ffffff"?{...source,FillColor:mask}:source;
+  return <g transform={`translate(${number(layer,"X",0)} ${number(layer,"Y",0)}) scale(${bool(layer,"FlipX",false)?-1:1} ${bool(layer,"FlipY",false)?-1:1}) rotate(${number(layer,"Rotation",0)}) scale(${number(layer,"ScaleX",1)*number(layer,"Scale",1)} ${number(layer,"ScaleY",1)*number(layer,"Scale",1)}) rotate(${number(layer,"Angle",0)})`}><LayerShape layer={layer} designColor={designColor} pass="outline"/><LayerShape layer={layer} designColor={designColor}/></g>;
+});
+
+export const CrosshairParts=memo(function CrosshairParts({ design, animate=false, timeMs }: { design: CrosshairDesign; animate?:boolean; timeMs?:number }) {
   const runningTime=useCrosshairAnimationTime(design,animate&&timeMs===undefined);
   const rendered=(animate||timeMs!==undefined)?sampleCrosshairAnimation(design,timeMs??runningTime):design;
   const layers=layersOf(rendered),legacy=legacyOf(rendered),display=legacy.Display&&typeof legacy.Display==="object"?legacy.Display as Record<string,unknown>:{};
   const half=display.HalfPixel===true?.5:0, mask=str(display,"ColorMask","#ffffff");
-  return <svg className="slipi-crosshair-svg" viewBox="0 0 160 160" preserveAspectRatio="xMidYMid meet" aria-hidden="true"><g opacity={Math.max(0,Math.min(1,number(display,"Opacity",1)))} transform={`translate(${80+number(display,"OffsetX",0)+half} ${80+number(display,"OffsetY",0)+half}) scale(${Math.max(.01,number(display,"Scale",1))})`}>{layers.filter((layer)=>bool(layer,"Visible",true)).map((source,index)=>{const layer=mask.toLowerCase()!=="#ffffff"?{...source,FillColor:mask}:source;return <g key={index} transform={`translate(${number(layer,"X",0)} ${number(layer,"Y",0)}) rotate(${number(layer,"Rotation",0)}) scale(${number(layer,"ScaleX",1)*number(layer,"Scale",1)} ${number(layer,"ScaleY",1)*number(layer,"Scale",1)}) rotate(${number(layer,"Angle",0)})`}><LayerShape layer={layer} designColor={rendered.color} pass="outline"/><LayerShape layer={layer} designColor={rendered.color}/></g>;})}{rendered.pixels?.map(([x,y])=><rect key={`p-${x}-${y}`} x={(x-7)*4} y={(y-7)*4} width="4" height="4" fill={mask.toLowerCase()!=="#ffffff"?mask:rendered.color}/>)}</g></svg>;
-}
+  return <svg className="slipi-crosshair-svg" viewBox="0 0 160 160" preserveAspectRatio="xMidYMid meet" aria-hidden="true"><g opacity={Math.max(0,Math.min(1,number(display,"Opacity",1)))} transform={`translate(${80+number(display,"OffsetX",0)+half} ${80+number(display,"OffsetY",0)+half}) scale(${Math.max(.01,number(display,"Scale",1))})`}>{layers.map((source,index)=>bool(source,"Visible",true)?<RenderLayer key={index} source={source} mask={mask} designColor={rendered.color}/>:null)}{rendered.pixels?.map(([x,y])=><rect key={`p-${x}-${y}`} x={(x-7)*4} y={(y-7)*4} width="4" height="4" fill={mask.toLowerCase()!=="#ffffff"?mask:rendered.color}/>)}</g></svg>;
+});

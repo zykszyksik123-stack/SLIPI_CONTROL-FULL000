@@ -58,6 +58,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Update UI test failed' }
           node tests/hub-ui.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Gaming Hub UI test failed' }
+          node tests/crosshair-ui.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Crosshair animation UI test failed' }
+          node tests/session-ui.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Session and profile UI test failed' }
       - name: Test user installation and desktop shortcuts
         shell: powershell
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/installation.test.ps1

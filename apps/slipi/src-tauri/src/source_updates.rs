@@ -63,6 +63,7 @@ fn install(app:&tauri::AppHandle,version:&str,language:&str)->Result<(),String> 
     let transaction=root.join(".slipi-binary-updates").join(id);
     let bootstrap=transaction.join("bootstrap");std::fs::create_dir(&bootstrap).map_err(|e|e.to_string())?;
     for (name,data) in [("binary-update.ps1",WORKER),("update-window.ps1",WINDOW),("update-ui.json",LABELS)] {std::fs::write(bootstrap.join(name),data).map_err(|e|e.to_string())?;}
+    crate::features::games_prepare_exit(app)?;
     if crate::features::clips_is_recording(app.state())?{crate::features::clips_stop(app.state())?;}
     crate::features::clips_replay_stop(app.state())?;
     let mut worker=hidden("powershell.exe").args(["-NoProfile","-STA","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File"])
@@ -76,6 +77,8 @@ fn install(app:&tauri::AppHandle,version:&str,language:&str)->Result<(),String> 
         if Instant::now()>deadline{let _=std::fs::write(transaction.join("cancel"),b"cancel");return Err("The updater did not become ready. The application remains open.".into());}
         std::thread::sleep(Duration::from_millis(100));
     }
+    crate::media::finish_on_exit();
+    crate::session::finish_on_exit(app)?;
     let _=app.emit("slipi-update-stage","closing");app.exit(0);Ok(())
 }
 #[tauri::command]
@@ -83,7 +86,7 @@ pub async fn install_update(app:tauri::AppHandle,version:String,language:String)
     if app.state::<UpdateRuntime>().0.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_err(){return Err("An update is already running".into());}
     let handle=app.clone();
     let result=tauri::async_runtime::spawn_blocking(move||install(&handle,&version,&language)).await.map_err(|e|e.to_string()).and_then(|r|r);
-    if result.is_err(){app.state::<UpdateRuntime>().0.store(false,Ordering::SeqCst);}
+    if result.is_err(){crate::features::games_cancel_exit(&app);app.state::<UpdateRuntime>().0.store(false,Ordering::SeqCst);}
     result
 }
 fn valid_transaction(value:&str)->bool {

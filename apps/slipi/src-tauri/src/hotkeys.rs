@@ -89,7 +89,9 @@ pub fn start(app:AppHandle){
             if pause_until.is_some_and(|deadline|Instant::now()>=deadline){pause_until=None;CAPTURING.store(false,Ordering::SeqCst);if let Err(e)=register(&bindings){status(vec![e]);}}
             let mut message=MSG::default();while unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){if message.message==WM_HOTKEY&&pause_until.is_none(){if let Some(action)=ACTIONS.get(message.wParam.0.saturating_sub(1)){dispatch(app.clone(),(*action).into())}}}
             let trigger=ANIMATION_TRIGGER.load(Ordering::Relaxed);let active=OVERLAY_ACTIVE.load(Ordering::Relaxed)&&!CAPTURING.load(Ordering::Relaxed)&&!crate::source_updates::in_progress(&app);
-            for(i,(key,name,required))in [(1,"fire",1),(2,"aim",2)].into_iter().enumerate(){let pressed=active&&trigger==required&&(unsafe{GetAsyncKeyState(key)} as u16&0x8000)!=0;if pressed!=last_pressed[i]{last_pressed[i]=pressed;let _=app.emit("slipi-crosshair-trigger",serde_json::json!({"trigger":name,"pressed":pressed}));}}
+            // Only the overlay consumes global mouse state. Broadcasting also woke
+            // the main library/editor and FPS windows on every shot.
+            for(i,(key,name,required))in [(1,"fire",1),(2,"aim",2)].into_iter().enumerate(){let pressed=active&&trigger==required&&(unsafe{GetAsyncKeyState(key)} as u16&0x8000)!=0;if pressed!=last_pressed[i]{last_pressed[i]=pressed;let _=app.emit_to("crosshair-overlay","slipi-crosshair-trigger",serde_json::json!({"trigger":name,"pressed":pressed}));}}
             std::thread::sleep(Duration::from_millis(if active&&trigger>0{12}else{24}));
         }
     });

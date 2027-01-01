@@ -3,16 +3,13 @@ resolver = "3"
 members = ["crates/*", "apps/slipi/src-tauri"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-thiserror = "2"
 windows = "0.62"
-windows-core = "0.62"
-norbanner-core = { path = "crates/norbanner-core" }
 norbanner-shell = { path = "crates/norbanner-shell" }
 
 [workspace.lints.clippy]
@@ -24,7 +21,7 @@ expect_used = "warn"
 lto = true
 codegen-units = 1
 strip = true
-# Un fallo cierra el proceso sin mГѓВЎs: el guardiГѓВЎn devuelve la barra de tareas.
+# Unrecoverable native failures terminate the process; settings recover on restart.
 panic = "abort"
 
 

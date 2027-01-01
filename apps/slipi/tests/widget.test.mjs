@@ -81,14 +81,14 @@ test("widget layouts account for enabled metrics, font size, and editor controls
   assert.deepEqual(model.widgetLayout({ ...noMetrics, editing: true }), { width: 360, barHeight: 20, height: 104 });
 });
 
-test("server rendering represents unavailable telemetry and extrema with dashes", () => {
+test("server rendering represents unavailable telemetry and extrema with NA", () => {
   const readings = model.emptyReadings();
   assert.deepEqual(readings, { fps: null, cpu: null, gpu: null, ram: null, ping: null });
   const html = render(settings, readings);
   assert.match(html, /aria-label="System readings"/);
-  assert.equal((html.match(/—/g) || []).length, 7);
+  assert.equal((html.match(/NA/g) || []).length, 7);
   assert.equal((html.match(/slipi-strip-metric metric-/g) || []).length, 4);
-  assert.doesNotMatch(html, /<polyline|<span>\d|—%|— ms|NaN|Infinity|undefined/);
+  assert.doesNotMatch(html, /<polyline|<span>\d|NA%|NA ms|NaN|Infinity|undefined/);
   const independent = model.emptyReadings();
   readings.fps = 60;
   assert.equal(independent.fps, null);

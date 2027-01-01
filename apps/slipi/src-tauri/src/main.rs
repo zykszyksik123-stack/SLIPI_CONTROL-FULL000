@@ -7,6 +7,8 @@ mod slipi;
 mod verification;
 mod source_updates;
 mod installation;
+mod media;
+mod session;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
@@ -85,16 +87,6 @@ fn pick_path(owner: isize, filter: Option<(&str, &str)>) -> Option<String> {
     }
 }
 
-#[tauri::command]
-fn open_system_settings(page: String) -> Result<(), String> {
-    let uri = match page.as_str() {
-        "gaming" => "ms-settings:gaming-gamemode",
-        "display" => "ms-settings:display",
-        "sound" => "ms-settings:sound",
-        _ => return Err("Unknown settings page".into()),
-    };
-    norbanner_shell::launcher::open(uri).map_err(|error| error.to_string())
-}
 fn focus_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -126,6 +118,7 @@ fn main() {
             verification::stage("webview created");
             if let Err(error)=features::migrate_legacy_data(app.handle().clone()) { eprintln!("SLIPI data import: {error}"); }
             verification::stage("data loaded");
+            if let Err(error)=session::recover_on_start(app.handle()) { eprintln!("SLIPI recovery: {error}"); }
             hotkeys::start(app.handle().clone());
             if features::portable_root().is_none() {features::restore_widget(app.handle().clone());}
             verification::start_if_requested(app.handle().clone());
@@ -135,7 +128,7 @@ fn main() {
             if window.label()=="main" { if let tauri::WindowEvent::CloseRequested{api,..}=event {
                 api.prevent_close();
                 let app=window.app_handle().clone();
-                tauri::async_runtime::spawn_blocking(move || { let _=features::clips_stop(app.state());let _=features::clips_replay_stop(app.state());app.exit(0); });
+                tauri::async_runtime::spawn_blocking(move || { if let Err(error)=features::games_prepare_exit(&app){eprintln!("SLIPI profile shutdown: {error}");}let _=features::clips_stop(app.state());let _=features::clips_replay_stop(app.state());media::finish_on_exit();if let Err(error)=session::finish_on_exit(&app){eprintln!("SLIPI shutdown recovery: {error}");}app.exit(0); });
             } }
         })
         .invoke_handler(tauri::generate_handler![
@@ -146,7 +139,6 @@ fn main() {
             features::games_import,
             features::games_export,
             features::games_history,
-            features::games_running,
             features::games_auto_tick,
             features::crosshairs_list,
             features::crosshairs_catalog,
@@ -161,6 +153,23 @@ fn main() {
             features::clips_capture_sources,
             features::clips_capture_settings,
             features::clips_capture_settings_save,
+            features::clips_replay_status,
+            media::media_library,
+            media::media_metadata_set,
+            media::media_storage_settings,
+            media::media_storage_save,
+            media::media_storage_preview,
+            media::media_storage_cleanup,
+            media::media_editor_preview,
+            media::media_export_start,
+            media::media_export_status,
+            media::media_export_cancel,
+            session::sessions_list,
+            session::sessions_current,
+            session::sessions_get,
+            session::sessions_delete,
+            session::sessions_note,
+            session::sessions_recover,
             features::clips_settings,
             features::clips_settings_save,
             features::clips_folder_set,
@@ -206,7 +215,7 @@ fn main() {
             installation::install_for_user,
             verification::frontend_error,
             source_updates::check_update,source_updates::install_update,source_updates::update_app_ready,
-            pick_folder,pick_game_exe,open_system_settings
+            pick_folder,pick_game_exe
         ]).run(tauri::generate_context!());
     if let Err(error) = result {
         eprintln!("SLIPI CONTROL: {error}");

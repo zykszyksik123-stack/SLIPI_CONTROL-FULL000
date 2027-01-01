@@ -28,11 +28,18 @@ async fn automatic_tick(app: &AppHandle) -> Result<ActiveGameView, String> {
 }
 
 async fn settled_profile(app: &AppHandle, expected: Option<&str>) -> Result<ActiveGameView, String> {
-    // The visible frontend polls concurrently. A rejected overlapping scan
-    // returns its cached profile, so wait for the in-flight scan to finish.
+    settled_profile_state(app, expected, None).await
+}
+
+async fn settled_profile_state(app: &AppHandle, expected: Option<&str>, widget: Option<bool>) -> Result<ActiveGameView, String> {
+    // Scans are throttled for three seconds and the visible frontend polls
+    // concurrently. Wait for the requested native state, not a cached reply.
+    // A profile edit can retain the same game ID while its widget changes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let mut active = automatic_tick(app).await?;
-    for _ in 0..30 {
-        if active.game.as_deref() == expected { break; }
+    loop {
+        if active.game.as_deref() == expected && widget.is_none_or(|enabled| fps_overlay_is_enabled(app.clone()) == enabled) { break; }
+        if std::time::Instant::now() >= deadline { break; }
         tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(100)))
             .await.map_err(|e| e.to_string())?;
         active = automatic_tick(app).await?;
@@ -57,13 +64,13 @@ async fn verify_widget_manual_intent(
     let mut automatic = profile.clone();
     automatic.widget = true;
     games_save(app.clone(), automatic.clone())?;
-    let active = automatic_tick(app).await?;
+    let active = settled_profile_state(app, Some("slipi-test-game"), Some(true)).await?;
     check(
         results,
         "automatic widget profile shown",
         active.game.as_deref() == Some("slipi-test-game")
             && fps_overlay_is_enabled(app.clone()),
-        "The isolated running dummy game requests the real native widget",
+        format!("Waited for the isolated dummy game's widget: game={:?}, visible={}", active.game, fps_overlay_is_enabled(app.clone())),
     );
 
     fps_overlay_set(app.clone(), true).await?;
@@ -171,6 +178,17 @@ async fn verify_automatic_replay_window(
     let mut tick_errors = Vec::new();
     if let Err(error) = &started { tick_errors.push(error.clone()); }
     samples.push((main.is_visible().unwrap_or(false), main.is_minimized().unwrap_or(true)));
+    // Saving the replay-enabled profile does not bypass the native scan's
+    // three-second throttle. Include the wait in visibility observations,
+    // then assert that capture stays alive after it actually starts.
+    let start_deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !capture_live && std::time::Instant::now() < start_deadline {
+        tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(100)))
+            .await.map_err(|e| e.to_string())?;
+        if let Err(error) = automatic_tick(app).await { tick_errors.push(error); }
+        capture_live = clips_replay_is_enabled(app.state())?;
+        samples.push((main.is_visible().unwrap_or(false), main.is_minimized().unwrap_or(true)));
+    }
     // Check delayed frontend/game polls as well as the initial start. A replay
     // that briefly starts and exits cannot count as a successful capture test.
     for _ in 0..4 {
@@ -181,7 +199,7 @@ async fn verify_automatic_replay_window(
     }
     let preserved = samples.iter().all(|(visible, minimized)| *visible && !*minimized);
     let detail = format!(
-        "minimizeOnRecord=true; (visible,minimized) baseline/start/four one-second ticks={samples:?}; capture remained live={capture_live}; errors={tick_errors:?}"
+        "minimizeOnRecord=true; (visible,minimized) baseline/startup-wait/four one-second ticks={samples:?}; capture remained live={capture_live}; errors={tick_errors:?}"
     );
     if started.is_ok() && capture_live && tick_errors.is_empty() {
         check(results, "automatic replay preserves main window", preserved, detail);
@@ -288,6 +306,7 @@ async fn run(
         widget: false,
         replay: false,
         performance: false,
+        ..Default::default()
     };
     games_save(app.clone(), profile.clone())?;
     let exported = games_export(app.clone())?;
@@ -315,19 +334,12 @@ async fn run(
     check(
         results,
         "detect running game",
-        games_running()?
+        crate::discovery::process_inventory()?
             .iter()
-            .any(|name| name == "slipi-test-game"),
-        "Windows tasklist",
+            .any(|process| process.name == "slipi-test-game"),
+        "Native Windows process inventory",
     );
-    let active = games_auto_tick(
-        app.clone(),
-        app.state(),
-        app.state(),
-        app.state(),
-        app.state(),
-    )
-    .await?;
+    let active = settled_profile(app, Some("slipi-test-game")).await?;
     check(
         results,
         "automatic game profile",
@@ -441,6 +453,10 @@ async fn run(
         );
         return Ok(());
     }
+    match crate::media::verify_pipeline(app, root).await {
+        Ok(checks) => results.extend(checks),
+        Err(error) => check(results, "media pipeline integration", false, error),
+    }
     verify_automatic_replay_window(app, &profile, results).await?;
     let file = match clips_start(app.clone(), app.state(), app.state(), Some(30), Some(8)).await {
         Ok(file) => {
@@ -532,6 +548,12 @@ async fn run(
         results.push(json!({"name":"desktop instant replay","passed":false,"status":"blocked","detail":error}));
         return Ok(());
     }
+    delay(3).await;
+    let partial_status=serde_json::to_value(clips_replay_status(app.state())?).map_err(|e|e.to_string())?;
+    let partial_clip=clips_replay_save(app.clone(),app.state())?;
+    let partial_seconds=clips_duration(app.clone(),partial_clip.clone()).await?;
+    check(results,"save available replay while buffer fills",partial_status["availableSeconds"].as_f64().is_some_and(|seconds|seconds>0.0&&seconds<15.0)&&partial_seconds.is_some_and(|seconds|(1..15).contains(&seconds))&&clips_replay_is_enabled(app.state())?,format!("status={partial_status}, saved={partial_seconds:?} seconds, buffer resumed"));
+    clips_delete(app.clone(),partial_clip)?;
     delay(17).await;
     check(
         results,
